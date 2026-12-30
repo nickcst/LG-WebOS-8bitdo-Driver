@@ -329,7 +329,7 @@ static int looks_like(int fd, const char *name, int product, int trigger_max)
 }
 
 /* Calls recorded by the stand-in luna-send (see run-vm.sh). */
-static int home_calls(void)
+static int luna_calls(const char *call)
 {
 	char b[1024] = "", *q = b;
 	int fd = open("/tmp/luna", O_RDONLY), n = 0;
@@ -338,10 +338,15 @@ static int home_calls(void)
 		return 0;
 	if (read(fd, b, sizeof b - 1) < 0) { }
 	close(fd);
-	while ((q = strstr(q, "-n 1 luna://com.webos.applicationManager/launch {\"id\":\"com.webos.app.home\"}")))
+	while ((q = strstr(q, call)))
 		n++, q++;
 	return n;
 }
+
+#define HOME_CALL "-n 1 luna://com.webos.applicationManager/launchDefaultApp " \
+	"{\"category\":\"home\",\"params\":{\"activateType\":\"home\",\"launchType\":\"homeKey\"}}\n"
+#define LG_HOME_CALL "-n 1 luna://com.webos.applicationManager/launch {\"id\":\"com.webos.app.home\"}\n"
+#define home_calls() luna_calls(HOME_CALL)
 
 static pid_t start(const char *bin, const char *a1, const char *a2)
 {
@@ -491,6 +496,12 @@ int main(int argc, char **argv)
 	report(a, none, 20);
 	report(a, guide, 20);
 	CHECK(WAIT(home_calls() == 2, 3000), "second press opens Home again");
+	ms(500);
+	CHECK(!luna_calls(LG_HOME_CALL), "LG's Home is not forced when the TV has a default Home app");
+	close(open("/tmp/luna-no-default", O_CREAT | O_WRONLY, 0600));
+	report(a, none, 20);
+	report(a, guide, 20);
+	CHECK(WAIT(luna_calls(LG_HOME_CALL) == 1, 3000), "falls back to LG's Home without a default");
 	close(fd);
 	kill(drv, SIGTERM);
 	waitpid(drv, &st, 0);

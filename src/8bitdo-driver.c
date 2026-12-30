@@ -407,21 +407,27 @@ static void pad_destroy(struct pad *p)
 	logmsg("player %d: virtual pad removed", p->player);
 }
 
-/* Open the TV's Home screen. Its answer goes to the log, like all output of the child. */
+/* Open the TV's Home screen with the request webOS 25 sends for the remote's Home button. It
+ * opens the default Home app, so a launcher picked in Home Chooser is respected. Older
+ * releases have no default to look up and refuse; LG's own Home is opened there. */
 static void go_home(void)
 {
-	static const char *const paths[] = { "/usr/bin/luna-send", "/usr/sbin/luna-send" };
-	int i;
+	static const char script[] =
+		"PATH=$PATH:/usr/bin:/usr/sbin:/bin\n"
+		"sam=luna://com.webos.applicationManager\n"
+		"r=$(luna-send -n 1 $sam/launchDefaultApp '{\"category\":\"home\",\"params\":"
+		"{\"activateType\":\"home\",\"launchType\":\"homeKey\"}}' 2>&1)\n"
+		"echo \"Home: $r\"\n"
+		"case $r in *returnValue*true*) ;; *)\n"
+		"  echo \"LG Home: $(luna-send -n 1 $sam/launch '{\"id\":\"com.webos.app.home\"}' 2>&1)\" ;;\n"
+		"esac\n";
 
 	if (fork())
 		return;
 	signal(SIGCHLD, SIG_DFL);
-	alarm(10);                      /* survives exec: never leave a stuck process behind */
 	dup2(2, 1);
-	for (i = 0; i < 2; i++)
-		execl(paths[i], "luna-send", "-n", "1", "luna://com.webos.applicationManager/launch",
-		      "{\"id\":\"com.webos.app.home\"}", (char *)NULL);
-	logmsg("cannot run luna-send: %s", strerror(errno));
+	execl("/bin/sh", "sh", "-c", script, (char *)NULL);
+	logmsg("cannot run sh: %s", strerror(errno));
 	_exit(127);
 }
 
