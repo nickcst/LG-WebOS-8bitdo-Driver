@@ -10,7 +10,8 @@
  *   X-input adapters  claimed through usbfs, woken up, and their reports translated here.
  *   D-input adapters  already decoded by the kernel's HID driver, but with a button and axis
  *                     layout apps do not expect; the event device is grabbed and remapped.
- * Both are republished through uinput as a standard "Microsoft X-Box 360 pad".
+ * Both are republished through uinput as an Xbox Series X|S controller (or, with --x360, an
+ * Xbox 360 one), with the same name, IDs and axes as the kernel's xpad driver would use.
  *
  * Everything runs in one poll() loop; no kernel modules, no libraries.
  */
@@ -44,7 +45,6 @@
 #endif
 
 #define VENDOR_8BITDO 0x2dc8
-#define PAD_NAME "Microsoft X-Box 360 pad"
 
 #define MAX_PADS 4          /* the Xbox 360 protocol has four player LEDs */
 #define MAX_EXTRA_IDS 16
@@ -66,6 +66,16 @@ struct event {
 	uint16_t type, code;
 	int32_t value;
 };
+
+/* The controller that apps see. */
+struct identity {
+	const char *name;
+	uint16_t product, version;
+	int trigger_max;
+};
+static const struct identity XBOX_SERIES = { "Microsoft Xbox Series S|X Controller", 0x0b12, 0x0509, 1023 };
+static const struct identity XBOX_360 = { "Microsoft X-Box 360 pad", 0x028e, 0x0114, 255 };
+static const struct identity *identity = &XBOX_SERIES;
 
 static int verbose, opt_rumble = 1, opt_dinput = 1, opt_all;
 static struct { unsigned vid, pid; } extra_ids[MAX_EXTRA_IDS];
@@ -273,7 +283,7 @@ static const uint16_t KEYS[] = {
 static const struct { uint16_t code; int min, max, fuzz, flat; } AXES[] = {
 	{ ABS_X, -32768, 32767, 16, 128 }, { ABS_Y, -32768, 32767, 16, 128 },
 	{ ABS_RX, -32768, 32767, 16, 128 }, { ABS_RY, -32768, 32767, 16, 128 },
-	{ ABS_Z, 0, 255, 0, 0 }, { ABS_RZ, 0, 255, 0, 0 },
+	{ ABS_Z, 0, 0, 0, 0 }, { ABS_RZ, 0, 0, 0, 0 },        /* maximum: identity->trigger_max */
 	{ ABS_HAT0X, -1, 1, 0, 0 }, { ABS_HAT0Y, -1, 1, 0, 0 },
 };
 #define N_KEYS ((int)(sizeof KEYS / sizeof *KEYS))
@@ -331,7 +341,7 @@ static struct pad pads[MAX_PADS];
 
 static int uinput_try(struct pad *p, int rumble)
 {
-	struct uinput_setup s = { .id = { BUS_USB, 0x045e, 0x028e, 0x0114 } };
+	struct uinput_setup s = { .id = { BUS_USB, 0x045e, identity->product, identity->version } };
 	int fd = open_uinput(O_RDWR | O_NONBLOCK), i, bad;
 
 	if (fd < 0)
@@ -343,6 +353,8 @@ static int uinput_try(struct pad *p, int rumble)
 		struct uinput_abs_setup a = { .code = AXES[i].code, .absinfo = {
 			.minimum = AXES[i].min, .maximum = AXES[i].max,
 			.fuzz = AXES[i].fuzz, .flat = AXES[i].flat } };
+		if (AXES[i].code == ABS_Z || AXES[i].code == ABS_RZ)
+			a.absinfo.maximum = identity->trigger_max;
 		bad |= ioctl(fd, UI_SET_ABSBIT, AXES[i].code);
 		bad |= ioctl(fd, UI_ABS_SETUP, &a);
 	}
@@ -350,7 +362,7 @@ static int uinput_try(struct pad *p, int rumble)
 		bad |= ioctl(fd, UI_SET_EVBIT, EV_FF) | ioctl(fd, UI_SET_FFBIT, FF_RUMBLE);
 		s.ff_effects_max = MAX_EFFECTS;
 	}
-	strcpy(s.name, PAD_NAME);
+	strcpy(s.name, identity->name);
 	bad |= ioctl(fd, UI_SET_PHYS, "8bitdo-driver/input0");
 	bad |= ioctl(fd, UI_DEV_SETUP, &s);
 	if (bad || ioctl(fd, UI_DEV_CREATE)) {
@@ -498,8 +510,8 @@ static void xinput_report(struct pad *p, const uint8_t *d, int n)
 		s[map[i].key] = d[map[i].byte] >> map[i].bit & 1;
 	s[A_HX] = (d[2] >> 3 & 1) - (d[2] >> 2 & 1);
 	s[A_HY] = (d[2] >> 1 & 1) - (d[2] & 1);
-	s[A_Z] = d[4];
-	s[A_RZ] = d[5];
+	s[A_Z] = d[4] * identity->trigger_max / 255;
+	s[A_RZ] = d[5] * identity->trigger_max / 255;
 #define LE16(o) ((int16_t)(d[o] | d[(o) + 1] << 8))
 	s[A_X] = LE16(6);
 	s[A_Y] = ~LE16(8);              /* Xbox: up is positive; Linux: down is */
@@ -689,7 +701,7 @@ static void dinput_publish(struct pad *p)
 {
 	int rxy = p->has_abs[ABS_RX] && p->has_abs[ABS_RY], i;
 	int lt = rxy ? ABS_Z : ABS_BRAKE, rt = rxy ? ABS_RZ : ABS_GAS;
-	int *s = p->state;
+	int *s = p->state, max = identity->trigger_max;
 
 	for (i = 0; i < N_KEYS; i++)
 		s[i] = BIT(p->held, KEYS[i]);
@@ -698,8 +710,8 @@ static void dinput_publish(struct pad *p)
 	s[A_Y] = stick(p, ABS_Y);
 	s[A_RX] = stick(p, rxy ? ABS_RX : ABS_Z);
 	s[A_RY] = stick(p, rxy ? ABS_RY : ABS_RZ);
-	s[A_Z] = p->has_abs[lt] ? scale(p, lt, 0, 255) : BIT(p->held, BTN_TL2) * 255;
-	s[A_RZ] = p->has_abs[rt] ? scale(p, rt, 0, 255) : BIT(p->held, BTN_TR2) * 255;
+	s[A_Z] = p->has_abs[lt] ? scale(p, lt, 0, max) : BIT(p->held, BTN_TL2) * max;
+	s[A_RZ] = p->has_abs[rt] ? scale(p, rt, 0, max) : BIT(p->held, BTN_TR2) * max;
 	s[A_HX] = p->has_abs[ABS_HAT0X] ? p->abs[ABS_HAT0X].value
 		: BIT(p->held, BTN_DPAD_RIGHT) - BIT(p->held, BTN_DPAD_LEFT);
 	s[A_HY] = p->has_abs[ABS_HAT0Y] ? p->abs[ABS_HAT0Y].value
@@ -1230,6 +1242,7 @@ static void usage(void)
 	      "  -v, --verbose     log every input report\n"
 	      "  --id VID:PID      also handle this USB device (hex; repeatable)\n"
 	      "  --all             handle Xbox 360-type pads of every vendor\n"
+	      "  --x360            appear as an Xbox 360 pad instead of an Xbox Series one\n"
 	      "  --no-rumble       do not offer rumble to apps\n"
 	      "  --no-dinput       leave adapters in D-input mode alone\n"
 	      "  --version\n", stderr);
@@ -1249,6 +1262,8 @@ int main(int argc, char **argv)
 			verbose = 1;
 		} else if (!strcmp(a, "--all")) {
 			opt_all = 1;
+		} else if (!strcmp(a, "--x360")) {
+			identity = &XBOX_360;
 		} else if (!strcmp(a, "--no-rumble")) {
 			opt_rumble = 0;
 		} else if (!strcmp(a, "--no-dinput")) {
