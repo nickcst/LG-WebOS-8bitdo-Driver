@@ -316,6 +316,18 @@ static int ax(int fd, int code)
 	return a.value;
 }
 
+static int looks_like(int fd, const char *name, int product, int trigger_max)
+{
+	struct input_absinfo a = { 0 };
+	struct input_id id = { 0 };
+	char n[80] = "";
+
+	ioctl(fd, EVIOCGNAME(sizeof n), n);
+	ioctl(fd, EVIOCGID, &id);
+	ioctl(fd, EVIOCGABS(ABS_RZ), &a);
+	return !strcmp(n, name) && id.vendor == 0x045e && id.product == product && a.maximum == trigger_max;
+}
+
 static pid_t start(const char *bin, const char *a1, const char *a2)
 {
 	pid_t p = fork();
@@ -357,14 +369,14 @@ int main(int argc, char **argv)
 	CHECK(WAIT(a->awake, 3000), "adapter received the LED wake-up packet");
 	CHECK(a->led == 2 && a->caps >= 2, "LED is player 1, capability requests sent");
 	fd = open_pad(0);
-	CHECK(fd >= 0, "pad event device opens");
+	CHECK(looks_like(fd, "Microsoft Xbox Series S|X Controller", 0x0b12, 1023), "looks like an Xbox Series pad");
 	report(a, press, 20);
 	CHECK(WAIT(key(fd, BTN_A), 2000), "A pressed");
 	CHECK(key(fd, BTN_START) && key(fd, BTN_TL) && !key(fd, BTN_B) && !key(fd, BTN_TR), "other buttons");
 	CHECK(ax(fd, ABS_HAT0Y) == -1 && ax(fd, ABS_HAT0X) == 0, "d-pad up");
 	CHECK(ax(fd, ABS_X) == 32767 && ax(fd, ABS_Y) == -32768, "left stick right/up");
 	CHECK(ax(fd, ABS_RX) == -32768 && ax(fd, ABS_RY) == 32767, "right stick left/down");
-	CHECK(ax(fd, ABS_Z) == 200 && ax(fd, ABS_RZ) == 7, "triggers");
+	CHECK(ax(fd, ABS_Z) == 802 && ax(fd, ABS_RZ) == 28, "triggers");
 	CHECK(!b->awake && !c->awake, "IDLE adapter and other vendors' pads left alone");
 
 	/* --- rumble */
@@ -416,7 +428,7 @@ int main(int argc, char **argv)
 	CHECK(ax(fd2, ABS_HAT0X) == 1, "d-pad right");
 	CHECK(ax(fd2, ABS_X) == 32767 && ax(fd2, ABS_Y) == -32768, "left stick");
 	CHECK(ax(fd2, ABS_RX) == -32768 && ax(fd2, ABS_RY) == 32767, "right stick");
-	CHECK(ax(fd2, ABS_RZ) == 255 && ax(fd2, ABS_Z) == 100, "triggers");
+	CHECK(ax(fd2, ABS_RZ) == 1023 && ax(fd2, ABS_Z) == 401, "triggers");
 	report(d, hn, sizeof hn);
 	CHECK(WAIT(!key(fd2, BTN_A), 2000) && !ax(fd2, ABS_X) && !ax(fd2, ABS_RX) && !ax(fd2, ABS_RY), "neutral again");
 	close(fd2);
@@ -438,11 +450,12 @@ int main(int argc, char **argv)
 	if (system("/bin/busybox modprobe ff-memless; /bin/busybox modprobe xpad")) { }
 	CHECK(WAIT(driver_of("xpad"), 5000), "xpad bound to the adapter");
 	a->awake = 0;
-	drv = start(argv[1], "run", NULL);
+	drv = start(argv[1], "run", "--x360");
 	CHECK(WAIT(npads() == 1 && a->awake, 6000) && driver_of("usbfs"), "driver takes over from xpad");
 	fd = open_pad(0);
 	report(a, press, 20);
-	CHECK(WAIT(key(fd, BTN_A), 2000), "input works");
+	CHECK(WAIT(key(fd, BTN_A), 2000) && ax(fd, ABS_Z) == 200, "input works");
+	CHECK(looks_like(fd, "Microsoft X-Box 360 pad", 0x028e, 255), "--x360 looks like an Xbox 360 pad");
 	close(fd);
 	kill(drv, SIGTERM);
 	waitpid(drv, &st, 0);
