@@ -1,5 +1,8 @@
 #!/bin/sh
-# Start or stop the installed driver: 8bitdo-start start|stop|restart
+# Control the installed driver:
+#   8bitdo-start start|stop|restart
+#   8bitdo-start status              state and options as JSON, for the settings app
+#   8bitdo-start set [options]       check and save the driver's options, then restart it
 DIR=$(cd "$(dirname "$0")" && pwd)
 PIDFILE=/tmp/8bitdo-driver.pid
 LOG=/tmp/8bitdo-driver.log
@@ -10,7 +13,7 @@ running() {
 }
 start() {
 	running && return
-	# options holds plain words, checked by install.sh
+	# options holds plain words, checked by install.sh or "set"
 	# shellcheck disable=SC2046
 	"$DIR/8bitdo-driver" run $(cat "$DIR/options" 2>/dev/null) >>$LOG 2>&1 </dev/null &
 	echo $! > $PIDFILE
@@ -18,12 +21,29 @@ start() {
 stop() {
 	running || return 0
 	kill "$pid"
-	for _ in 1 2 3 4 5; do running || break; sleep 1; done
+	for _ in 1 2 3 4 5 6 7 8 9 10; do
+		running || break
+		sleep 0.3 2>/dev/null || sleep 1
+	done
 	rm -f $PIDFILE
 }
 case "$1" in
 start) start ;;
 stop) stop ;;
 restart) stop; start ;;
-*) echo "usage: $0 start|stop|restart" >&2; exit 2 ;;
+status)
+	# shellcheck disable=SC2046
+	printf '{"options":"%s","driver":%s}\n' "$(cat "$DIR/options" 2>/dev/null)" \
+		"$("$DIR/8bitdo-driver" status $(cat "$DIR/options" 2>/dev/null))"
+	;;
+set)
+	shift
+	case "$*" in *[!A-Za-z0-9:._\ -]*) echo "bad characters in options" >&2; exit 2 ;; esac
+	# shellcheck disable=SC2048,SC2086
+	"$DIR/8bitdo-driver" check $* >/dev/null 2>&1 || { echo "invalid options: $*" >&2; exit 2; }
+	echo "$*" > "$DIR/options.new" && mv "$DIR/options.new" "$DIR/options" || exit 1
+	stop
+	start
+	;;
+*) echo "usage: $0 start|stop|restart|status|set [options]" >&2; exit 2 ;;
 esac
