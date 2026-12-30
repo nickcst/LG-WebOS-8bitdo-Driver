@@ -619,6 +619,46 @@ int main(int argc, char **argv)
 		waitpid(drv, &st, 0);
 	}
 
+	/* --- separate actions for short and long presses */
+	a->awake = 0;
+	drv = start(argv[1], "run", "--guide button:y --guide-hold app:com.example.hold");
+	CHECK(WAIT(npads() == 1 && a->awake, 6000), "starts with --guide-hold app:");
+	fd = open_pad(0);
+	report(a, guide_press, 20);
+	ms(50);
+	CHECK(!key(fd, BTN_Y), "short press waits for the release");
+	report(a, none, 20);
+	CHECK(WAIT(key(fd, BTN_Y), 500) && WAIT(!key(fd, BTN_Y), 500), "then taps the button");
+	CHECK(!luna_calls("example.hold"), "without the long press action");
+	report(a, guide_press, 20);
+	CHECK(WAIT(luna_calls("/launch {\"id\":\"com.example.hold\"}\n") == 1, 3000), "long press opens its app while held");
+	ms(600);
+	report(a, none, 20);
+	ms(300);
+	CHECK(luna_calls("example.hold") == 1 && !key(fd, BTN_Y) && !key(fd, BTN_MODE), "once, and without the short press action");
+	close(fd);
+	kill(drv, SIGTERM);
+	waitpid(drv, &st, 0);
+
+	a->awake = 0;
+	drv = start(argv[1], "run", "--guide-hold button:rt");
+	CHECK(WAIT(npads() == 1 && a->awake, 6000), "starts with only --guide-hold");
+	fd = open_pad(0);
+	report(a, guide_press, 20);
+	ms(50);
+	report(a, none, 20);
+	CHECK(WAIT(key(fd, BTN_MODE), 500) && WAIT(!key(fd, BTN_MODE), 500), "short press still reaches the TV");
+	report(a, guide_press, 20);
+	CHECK(WAIT(ax(fd, ABS_RZ) == 1023, 2000) && !key(fd, BTN_MODE), "long press acts as RT");
+	ms(1500);
+	CHECK(ax(fd, ABS_RZ) == 1023, "as long as it is held");
+	report(a, none, 20);
+	CHECK(WAIT(!ax(fd, ABS_RZ), 500) && !key(fd, BTN_MODE), "then released");
+	close(fd);
+	kill(drv, SIGTERM);
+	waitpid(drv, &st, 0);
+	CHECK(waitpid(start(argv[1], "check", "--guide-hold button:zz"), &st, 0) > 0 && WEXITSTATUS(st) == 2, "check validates --guide-hold");
+
 	/* --- Guide button opens Home */
 	a->awake = 0;
 	drv = start(argv[1], "run", "--guide home");

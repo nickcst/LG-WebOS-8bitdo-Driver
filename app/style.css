@@ -55,6 +55,8 @@ h1 { font-size: 52px; font-weight: 700; line-height: 1.15; }
 .row.focus .pick button { color: var(--accent); }
 .pick button:hover { background: var(--line); }
 .pick button.end { opacity: .22; }
+.row > em { font-style: normal; font-weight: 600; max-width: 380px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.row.focus .go { color: var(--accent); }
 .row .go { color: var(--soft); font-size: 40px; padding: 0 22px; }
 .group { font-size: 26px; font-weight: 600; color: var(--soft); margin: 34px 0 14px 32px; }
 

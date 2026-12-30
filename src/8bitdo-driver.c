@@ -56,8 +56,9 @@
 #define WAKE_FAST_MS 2000   /* repeat the wake-up this often at first ... */
 #define WAKE_SLOW_MS 10000  /* ... then this often, until the first report */
 #define WAKE_QUIET_MS 60000 /* and after this much silence once it has worked */
-#define GUIDE_HOLD_MS 400     /* --guide: a longer press goes to apps instead ... */
-#define GUIDE_MIN_MS 1200    /* ... and lasts at least this long; apps want 1 s for a "hold" */
+#define GUIDE_HOLD_MS 400     /* a longer press of the Guide button is a long press */
+#define GUIDE_MIN_MS 1200    /* apps see a long press at least this long; they want 1 s for a "hold" */
+#define GUIDE_TAP_MS 100     /* length of a button press made up for a short press */
 #define TRIGGER_KEY_AT 32   /* of 255: when a trigger counts as a pressed button */
 #define EXTRA_FILE "/tmp/8bitdo-driver.extra"
 #define LOG_MAX (256 * 1024)
@@ -73,8 +74,13 @@ struct event {
 #define BIT(a, n) ((a)[(n) / 8] >> ((n) % 8) & 1)
 
 static int verbose, opt_dinput = 1, opt_all, opt_swap;
-static enum { GUIDE_PASS, GUIDE_HOME, GUIDE_APP, GUIDE_OFF } opt_guide;
-static char guide_app[128];     /* app ID for GUIDE_APP */
+/* --guide and --guide-hold: what a short and a long press of the Guide button do */
+struct guide {
+	enum { GUIDE_PASS, GUIDE_HOME, GUIDE_APP, GUIDE_BUTTON, GUIDE_OFF } kind;
+	char app[128];          /* app ID for GUIDE_APP */
+	int button;             /* index in BUTTONS for GUIDE_BUTTON */
+};
+static struct guide opt_guide, opt_guide_hold;
 static int opt_rumble = 100;    /* strength in percent, 0 = not offered to apps */
 static int opt_deadzone;        /* percent of the stick's travel */
 static struct { unsigned vid, pid; } extra_ids[MAX_EXTRA_IDS];
@@ -388,11 +394,15 @@ struct pad {
 	int tries, seen, dead;
 	int64_t last_wake, last_report, in_retry;
 	uint8_t motor[2];       /* last strong/weak sent */
-	int guide_held;          /* --guide: button is down, since guide_since */
+	int guide_held;          /* Guide button is down, since guide_since */
+	int guide_long;          /* and that was long enough for the long press action */
 	int64_t guide_since;
+	/* button that apps see because of it: since guide_sent (0 = none), for at least guide_min
+	 * ms, and while the Guide button is down if guide_follow */
+	int guide_button, guide_follow, guide_min;
+	int64_t guide_sent;
 	uint32_t mapped;        /* which entries of maps[] are pressed */
 	uint8_t spare[XINPUT_LEN];      /* last report's spare bits */
-	int64_t guide_sent;      /* when it was passed on to apps, 0 = it is not */
 
 	/* D-input */
 	struct input_absinfo abs[ABS_CNT];
@@ -485,12 +495,18 @@ static void pad_destroy(struct pad *p)
 	logmsg("player %d: virtual pad removed", p->player);
 }
 
-/* Run what a short press of the Guide button is set to. Its answer goes to the log.
- *
- * Home is opened with the request webOS 25 sends for the remote's Home button: it opens the
- * default Home app, so a launcher picked in Home Chooser is respected. Older releases have
- * no default to look up and refuse; LG's own Home is opened there. */
-static void guide_action(void)
+static int find_button(const char *name, size_t len)
+{
+	int i;
+
+	for (i = 0; i < N_BUTTONS; i++)
+		if (strlen(BUTTONS[i].name) == len && !strncmp(BUTTONS[i].name, name, len))
+			return i;
+	return -1;
+}
+
+/* Open an app, or Home if app is "". The TV's answer goes to the log. */
+static void open_app(const char *app)
 {
 	static const char script[] =
 		"PATH=$PATH:/usr/bin:/usr/sbin:/bin\n"
@@ -509,33 +525,9 @@ static void guide_action(void)
 		return;
 	signal(SIGCHLD, SIG_DFL);
 	dup2(2, 1);
-	execl("/bin/sh", "sh", "-c", script, "guide", opt_guide == GUIDE_APP ? guide_app : "", (char *)NULL);
+	execl("/bin/sh", "sh", "-c", script, "guide", app, (char *)NULL);
 	logmsg("cannot run sh: %s", strerror(errno));
 	_exit(127);
-}
-
-/* --guide: decide what a press of the Guide (Xbox) button means. webOS answers it by opening the
- * Xbox app, so a short press is hidden and the chosen action runs when it is released. A hold is passed on,
- * because streaming apps open their menu with it. Returns what apps should see. */
-static int guide_button(struct pad *p, int down)
-{
-	int64_t now = now_ms();
-
-	if (down && !p->guide_held)
-		p->guide_since = now;
-	if (!down && p->guide_held && !p->guide_sent) {
-		if (opt_guide != GUIDE_OFF) {
-			logmsg("player %d: Guide button, opening %s", p->player,
-			       opt_guide == GUIDE_APP ? guide_app : "Home");
-			guide_action();
-		}
-	}
-	p->guide_held = down;
-	if (down && !p->guide_sent && now - p->guide_since >= GUIDE_HOLD_MS)
-		p->guide_sent = now;
-	if (!down && p->guide_sent && now - p->guide_sent >= GUIDE_MIN_MS)
-		p->guide_sent = 0;
-	return p->guide_sent != 0;
 }
 
 /* Remember the extra button pressed last, for the settings app's "press the button" step. */
@@ -614,6 +606,54 @@ static void assign_buttons(const struct pad *p, int *out)
 	}
 }
 
+static void guide_action(struct pad *p, const struct guide *g, int hold)
+{
+	const char *press = hold ? "long" : "short";
+
+	switch (g->kind) {
+	case GUIDE_HOME:
+	case GUIDE_APP:
+		logmsg("player %d: %s press of Guide, opening %s", p->player, press,
+		       g->kind == GUIDE_APP ? g->app : "Home");
+		open_app(g->kind == GUIDE_APP ? g->app : "");
+		break;
+	case GUIDE_PASS:
+	case GUIDE_BUTTON:
+		p->guide_button = g->kind == GUIDE_PASS ? find_button("guide", 5) : g->button;
+		p->guide_sent = now_ms();
+		p->guide_follow = hold;
+		p->guide_min = hold && g->kind == GUIDE_PASS ? GUIDE_MIN_MS : GUIDE_TAP_MS;
+		break;
+	case GUIDE_OFF:
+		break;
+	}
+}
+
+/* Tell short and long presses of the Guide (Xbox) button apart. webOS answers the button by opening
+ * the Xbox app, so apps and TV see nothing of it until it is clear which one it is. */
+static void guide_update(struct pad *p, int *out)
+{
+	int64_t now = now_ms();
+	int down = out[K_MODE];
+
+	out[K_MODE] = 0;
+	if (down && !p->guide_held) {
+		p->guide_since = now;
+		p->guide_long = p->guide_follow = 0;
+	}
+	if (down && !p->guide_long && now - p->guide_since >= GUIDE_HOLD_MS) {
+		p->guide_long = 1;
+		guide_action(p, &opt_guide_hold, 1);
+	}
+	if (!down && p->guide_held && !p->guide_long)
+		guide_action(p, &opt_guide, 0);
+	p->guide_held = down;
+	if (p->guide_sent && !(down && p->guide_follow) && now - p->guide_sent >= p->guide_min)
+		p->guide_sent = 0;
+	if (p->guide_sent)
+		press(out, p->guide_button, 255);
+}
+
 /* Ignore a stick near its centre, and stretch the rest so that the full range remains. */
 static void dead_zone(int *x, int *y)
 {
@@ -638,8 +678,8 @@ static void pad_flush(struct pad *p)
 	int out[N_STATE], i, n = 0;
 
 	assign_buttons(p, out);
-	if (opt_guide != GUIDE_PASS)
-		out[K_MODE] = guide_button(p, out[K_MODE]);
+	if (opt_guide.kind != GUIDE_PASS || opt_guide_hold.kind != GUIDE_PASS)
+		guide_update(p, out);
 	if (opt_deadzone) {
 		dead_zone(&out[A_X], &out[A_Y]);
 		dead_zone(&out[A_RX], &out[A_RY]);
@@ -1340,7 +1380,7 @@ static int run(void)
 	signal(SIGINT, on_signal);
 	signal(SIGHUP, SIG_IGN);
 	signal(SIGPIPE, SIG_IGN);
-	signal(SIGCHLD, SIG_IGN);       /* reap guide_action() children automatically */
+	signal(SIGCHLD, SIG_IGN);       /* reap open_app() children automatically */
 	uev = open_uevents();
 	logmsg("8bitdo-driver %s started", VERSION);
 
@@ -1582,9 +1622,10 @@ static void usage(void)
 	      "  --id VID:PID      also handle this USB device (hex; repeatable)\n"
 	      "  --all             handle Xbox 360-type pads of every vendor\n"
 	      "  --x360            same as --pad 360\n"
-	      "  --guide ACTION    what a short press of the Guide (Xbox) button does; holding it\n"
-	      "                    always reaches apps. pass (default): nothing special, home: open\n"
-	      "                    the TV's Home screen, app:ID: open that app, off: ignore it\n"
+	      "  --guide ACTION    what a short press of the Guide (Xbox) button does. pass (default):\n"
+	      "                    nothing special, home: open the TV's Home screen, app:ID: open that\n"
+	      "                    app, button:NAME: act as that button (see --map), off: nothing\n"
+	      "  --guide-hold ACTION  the same for a long press; pass sends it to the app in use\n"
 	      "  --map FROM:TO     make button FROM act as TO; repeatable. Buttons: a b x y lb rb lt rt back\n"
 	      "                    start guide l3 r3 up down left right. TO can also be none. For an extra\n"
 	      "                    button (L4, R4, paddle), FROM is the name the log shows when it is\n"
@@ -1619,16 +1660,6 @@ static int set_identity(const char *id)
 	return 0;
 }
 
-static int find_button(const char *name, size_t len)
-{
-	int i;
-
-	for (i = 0; i < N_BUTTONS; i++)
-		if (strlen(BUTTONS[i].name) == len && !strncmp(BUTTONS[i].name, name, len))
-			return i;
-	return -1;
-}
-
 static int add_map(const char *s)
 {
 	const char *to = strchr(s, ':');
@@ -1657,18 +1688,20 @@ static int add_map(const char *s)
 	return 1;
 }
 
-static int set_guide(const char *s)
+static int set_guide(struct guide *g, const char *s)
 {
 	if (!strcmp(s, "pass"))
-		opt_guide = GUIDE_PASS;
+		g->kind = GUIDE_PASS;
 	else if (!strcmp(s, "home"))
-		opt_guide = GUIDE_HOME;
+		g->kind = GUIDE_HOME;
 	else if (!strcmp(s, "off"))
-		opt_guide = GUIDE_OFF;
-	else if (!strncmp(s, "app:", 4) && s[4] && strlen(s + 4) < sizeof guide_app &&
+		g->kind = GUIDE_OFF;
+	else if (!strncmp(s, "button:", 7) && (g->button = find_button(s + 7, strlen(s + 7))) >= 0)
+		g->kind = GUIDE_BUTTON;
+	else if (!strncmp(s, "app:", 4) && s[4] && strlen(s + 4) < sizeof g->app &&
 		 strspn(s + 4, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_") == strlen(s + 4)) {
-		opt_guide = GUIDE_APP;
-		strcpy(guide_app, s + 4);
+		g->kind = GUIDE_APP;
+		strcpy(g->app, s + 4);
 	} else
 		return 0;
 	return 1;
@@ -1702,10 +1735,12 @@ int main(int argc, char **argv)
 		} else if (!strcmp(a, "--all")) {
 			opt_all = 1;
 		} else if (!strcmp(a, "--home-button")) {
-			opt_guide = GUIDE_HOME;
+			opt_guide.kind = GUIDE_HOME;
 		} else if (!strcmp(a, "--map") && i + 1 < argc && add_map(argv[i + 1])) {
 			i++;
-		} else if (!strcmp(a, "--guide") && i + 1 < argc && set_guide(argv[i + 1])) {
+		} else if (!strcmp(a, "--guide") && i + 1 < argc && set_guide(&opt_guide, argv[i + 1])) {
+			i++;
+		} else if (!strcmp(a, "--guide-hold") && i + 1 < argc && set_guide(&opt_guide_hold, argv[i + 1])) {
 			i++;
 		} else if (!strcmp(a, "--x360")) {
 			set_identity("360");

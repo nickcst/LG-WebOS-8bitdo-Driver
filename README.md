@@ -4,7 +4,7 @@ Makes 8BitDo controllers work through their 2.4 GHz USB adapter on a **rooted** 
 Written for a 55QNED85A6C.
 
 > **Status:** version 1.3.0 is confirmed working on a 55QNED85A6C with an 8BitDo adapter that shows up as `2dc8:301c`
-> while idle. Version 1.4.0 and its
+> while idle. Version 1.5.0 and its
 > settings app have only been tested in a VM and a desktop browser so far. Other adapters, rumble and several
 > players are untested on real hardware.
 
@@ -72,7 +72,8 @@ They replace all options set before. Without `--`, an update keeps the current o
 | Option | Effect |
 |---|---|
 | `--pad TYPE` | Controller that apps see: `series` (default), `360`, `dualsense`, `ds4` or `switch` |
-| `--guide ACTION` | Short press of the Guide (Xbox) button: `pass` leaves it to the TV (default), `home` opens the Home screen, including one picked in [Home Chooser](https://github.com/webosbrew/home-chooser), `app:ID` opens an app, `off` does nothing. Except with `pass`, holding it still reaches apps, for example to open a streaming app's menu. |
+| `--guide ACTION` | Short press of the Guide (Xbox) button: `pass` leaves it to the TV (default), `home` opens the Home screen, including one picked in [Home Chooser](https://github.com/webosbrew/home-chooser), `app:ID` opens an app, `button:NAME` acts as another button, `off` does nothing |
+| `--guide-hold ACTION` | The same for a long press (0.4 seconds or more). The default, `pass`, sends it to the app in use, for example to open a streaming app's menu. |
 | `--map FROM:TO` | Make a button act as another one; repeatable. Buttons: `a b x y lb rb lt rt back start guide l3 r3 up down left right`; `TO` can also be `none`. For an extra button, `FROM` is the name the log shows when it is pressed, such as `x14.0` or `k2c0`. |
 | `--swap-ab` | Swap A with B and X with Y |
 | `--deadzone N` | Ignore the inner N percent of the sticks (0 to 50) |

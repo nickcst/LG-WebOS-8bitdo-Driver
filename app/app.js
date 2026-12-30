@@ -10,7 +10,6 @@
 
   var RUMBLE = [[0, 'Off'], [25, 'Light'], [50, 'Medium'], [75, 'Strong'], [100, 'Full']];
   var DEADZONE = [0, 5, 10, 15, 20, 25, 30].map(function (n) { return [n, n ? n + '%' : 'Off']; });
-  var GUIDE = [['pass', 'Standard'], ['home', 'TV Home'], ['app', 'Open an app'], ['off', 'Nothing']];
   var EXTRAS = ['L4', 'R4', 'Left paddle', 'Right paddle'];
   /* the driver's button names, as printed on 8BitDo's Xbox-style controllers */
   var BUTTONS = [['a', 'A'], ['b', 'B'], ['x', 'X'], ['y', 'Y'], ['lb', 'LB'], ['rb', 'RB'], ['lt', 'LT'], ['rt', 'RT'],
@@ -231,11 +230,11 @@
     }
     it = {
       el: row, left: function () { step(-1); }, right: function () { step(1); },
-      enter: function () { if (it.open && it.open()) return; if (indexOf(list, get()) < list.length - 1) step(1); else { change(list[0][0]); it.draw(); } },
+      enter: function () { if (indexOf(list, get()) < list.length - 1) step(1); else { change(list[0][0]); it.draw(); } },
       draw: function () {
         var i = indexOf(list, get());
-        value.textContent = it.text ? it.text() : i < 0 ? get() : list[i][1];
-        sub.textContent = typeof note === 'function' ? note() : note;
+        value.textContent = i < 0 ? get() : list[i][1];
+        sub.textContent = note;
         prev.className = i === 0 ? 'end' : '';
         next.className = i === list.length - 1 ? 'end' : '';
       }
@@ -288,20 +287,31 @@
     return store('title:' + id) || id;
   }
 
-  function guideRow() {
-    var kind = function () { return set.guide.split(':')[0]; };
-    var row = pickRow('Guide button', function () {
-      if (mapOf('guide') >= 0) return 'Has no effect: Guide is changed in the button layout.';
-      return { pass: 'The TV decides. It usually opens the Xbox app.', home: 'Press for Home. Hold to send it to the app you are in.',
-        app: 'Press to open it. Hold to send it to the app you are in.', off: 'A press is ignored. Hold to send it to the app you are in.' }[kind()];
-    }, GUIDE, kind, function (v) {
-      if (v === 'app') chooseApp(row); else { set.guide = v; save(); }
-    });
-    row.text = function () { return kind() === 'app' ? appTitle(set.guide.slice(4)) : GUIDE[indexOf(GUIDE, kind())][1]; };
-    /* OK on "open an app" picks another app; left/right leave it */
-    row.open = function () { if (kind() !== 'app') return false; chooseApp(row); return true; };
-    row.draw();
-    return row;
+  /* What a short (key "guide") or long ("guideHold") press of the Guide button does. */
+  function guideRow(key, title, note, passName) {
+    var it = actionRow(title, note, choose), value = el('em');
+    it.el.insertBefore(value, it.el.lastElementChild);
+    function name(v) {
+      var i = v.indexOf(':'), arg = v.slice(i + 1);
+      if (i > 0) return v.slice(0, i) === 'app' ? appTitle(arg) : targetName(arg);
+      return { pass: passName, home: 'TV Home', off: 'Nothing' }[v] || v;
+    }
+    function apply(v) {
+      set[key] = v;
+      it.draw();
+      save();
+    }
+    function choose() {
+      var list = [['pass', passName], ['home', 'TV Home'], ['app', 'Open an app'], ['off', 'Nothing']], now = set[key];
+      BUTTONS.forEach(function (b) { if (b[0] !== 'guide') list.push(['button:' + b[0], targetName(b[0])]); });
+      listDialog(title, note, list, 4, function (v) {
+        if (v === 'app') chooseApp(function (id) { apply('app:' + id); }, choose); else apply(v);
+      }, Math.max(0, indexOf(list, now.slice(0, 4) === 'app:' ? 'app' : now)), true);
+    }
+    it.right = choose;
+    it.draw = function () { value.textContent = name(set[key]); };
+    it.draw();
+    return it;
   }
 
   /* The name of a button on the emulated controller. */
@@ -339,7 +349,8 @@
     function group(text) { rows.appendChild(el('div', 'group', text)); }
     drawPad();
     add(padStrip());
-    add(guideRow());
+    add(guideRow('guide', 'Guide button, short press', 'What happens when you press it.', 'TV default'));
+    add(guideRow('guideHold', 'Guide button, long press', 'What happens when you hold it.', 'Send to app'));
     add(pickRow('Swap A and B', 'Also swaps X and Y, for a Nintendo-style layout.', [[false, 'Off'], [true, 'On']], getter('swap'), setter('swap')));
     add(pickRow('Rumble', 'How strongly the controller vibrates.', RUMBLE, getter('rumble'), setter('rumble')));
     add(pickRow('Stick dead zone', 'Raise this if a stick drifts by itself.', DEADZONE, getter('deadzone'), setter('deadzone')));
@@ -464,8 +475,9 @@
     return d;
   }
 
-  function chooseApp(row) {
+  function chooseApp(chosen, back) {
     var d = openDialog('Which app should open?', 'Loading the app list');
+    d.back = back;
     exec("luna-send -n 1 luna://com.webos.applicationManager/listApps '{}'", function (err, out) {
       var apps = [];
       if (dialog !== d) return;         // closed in the meantime
@@ -480,17 +492,16 @@
       apps.sort(function (a, b) { return a[1].toLowerCase() < b[1].toLowerCase() ? -1 : 1; });
       listDialog('Which app should open?', '', apps, 1, function (id, title) {
         store('title:' + id, title);
-        set.guide = 'app:' + id;
-        row.draw();
-        save();
-      });
+        chosen(id);
+      }).back = back;
     });
   }
 
   /* All buttons with what they do. */
   function layout(at) {
     var entries, known = {};
-    entries = BUTTONS.map(function (b) {
+    /* the Guide button has its own settings */
+    entries = BUTTONS.filter(function (b) { return b[0] !== 'guide'; }).map(function (b) {
       var m = mapOf(b[0]);
       return [b[0], b[1], targetName(m < 0 ? usual(b[0]) : set.maps[m].to), m >= 0];
     });

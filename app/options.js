@@ -3,7 +3,7 @@ var Options = (function () {
   'use strict';
 
   function defaults() {
-    return { pad: 'series', guide: 'pass', swap: false, deadzone: 0, rumble: 100, maps: [], other: [] };
+    return { pad: 'series', guide: 'pass', guideHold: 'pass', swap: false, deadzone: 0, rumble: 100, maps: [], other: [] };
   }
 
   /* Options this app has no control for (--id, --all, ...) are kept as they are. */
@@ -14,6 +14,7 @@ var Options = (function () {
       case '--pad': s.pad = w[++i]; break;
       case '--x360': s.pad = '360'; break;
       case '--guide': s.guide = w[++i]; break;
+      case '--guide-hold': s.guideHold = w[++i]; break;
       case '--home-button': s.guide = 'home'; break;
       case '--swap-ab': s.swap = true; break;
       case '--deadzone': s.deadzone = +w[++i]; break;
@@ -21,7 +22,9 @@ var Options = (function () {
       case '--no-rumble': s.rumble = 0; break;
       case '--map':
         m = (w[++i] || '').split(':');
-        s.maps.push({ from: m[0], to: m[1] });
+        /* the app shows a changed Guide button in its Guide settings */
+        if (m[0] === 'guide') s.guide = s.guideHold = m[1] === 'none' ? 'off' : m[1] === 'guide' ? 'pass' : 'button:' + m[1];
+        else s.maps.push({ from: m[0], to: m[1] });
         break;
       default: s.other.push(w[i]);
       }
@@ -32,6 +35,7 @@ var Options = (function () {
   function format(s) {
     var w = ['--pad', s.pad];
     if (s.guide !== 'pass') w.push('--guide', s.guide);
+    if (s.guideHold !== 'pass') w.push('--guide-hold', s.guideHold);
     if (s.swap) w.push('--swap-ab');
     if (s.deadzone) w.push('--deadzone', s.deadzone);
     if (s.rumble !== 100) w.push('--rumble', s.rumble);

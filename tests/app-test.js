@@ -81,19 +81,25 @@ const check = (ok, what) => { console.log((ok ? 'ok    ' : 'FAIL  ') + what); if
   }
   check(await waitOptions(/^--pad series$/), 'back to Xbox Series');
 
-  await row('Guide button');
-  await key('ArrowRight');
-  check(await waitOptions(/--guide home/), 'Guide: TV Home');
-  await key('ArrowRight');
+  await row('Guide button, short'); await key('Enter');
+  check((await focused()) === 'TV default', 'Guide: shows the current choice');
+  await shot('guide');
+  await key('ArrowRight', 'Enter');
+  check(await waitOptions(/^--pad series --guide home$/) && /TV Home/.test(await focused()), 'Guide, short press: TV Home');
+  await key('Enter', 'ArrowRight', 'Enter');
   await waitText('.item', 'Arcade');
   check((await page.locator('.item').allInnerTexts()).join() === 'Arcade,Zebra TV', 'lists the apps in order, without hidden ones');
+  await key('Escape');
+  check((await focused()) === 'TV Home', 'Back returns to the actions');
+  await key('ArrowRight', 'Enter');
+  await waitText('.item', 'Arcade');
   await key('ArrowDown', 'Enter');
-  check(await waitOptions(/--guide app:com\.example\.tv/) && /Zebra TV/.test(await focused()), 'Guide: open an app');
-  await key('ArrowRight');
-  check(await waitOptions(/--guide off/), 'Guide: nothing');
-  await key('ArrowLeft', 'ArrowLeft'); await page.waitForTimeout(200);
-  await waitText('.item', 'Arcade'); await page.keyboard.press('Escape');
-  check(!(await page.locator('#dialog').isVisible()), 'Back closes the app list');
+  check(await waitOptions(/--guide app:com\.example\.tv$/) && /Zebra TV/.test(await focused()), 'Guide, short press: open an app');
+  await key('ArrowDown', 'Enter');
+  check((await focused()) === 'Send to app', 'Guide: long press has its own choice');
+  await key('ArrowDown', 'ArrowRight', 'Enter');
+  check(await waitOptions(/--guide app:com\.example\.tv --guide-hold button:b$/), 'Guide, long press: act as B');
+  await shot('guide-set');
 
   await row('Swap'); await key('ArrowRight');
   await row('Rumble'); await key('ArrowLeft', 'ArrowLeft');
@@ -110,7 +116,7 @@ const check = (ok, what) => { console.log((ok ? 'ok    ' : 'FAIL  ') + what); if
   await key('ArrowUp', 'ArrowUp', 'ArrowUp', 'ArrowUp', 'ArrowRight', 'Enter');  // Y
   check(await waitOptions(/--map a:y/), 'A acts as Y');
   check(/^A\s+Y$/.test(await focused()), 'and the layout shows it');
-  await key('ArrowDown', 'ArrowDown', 'ArrowDown', 'ArrowDown', 'ArrowRight');
+  await key('ArrowDown', 'ArrowDown', 'ArrowDown', 'ArrowDown');
   check((await focused()).startsWith('L4'), 'L4 is in the layout');
   await key('Enter');
   check(await waitText('.box h2', 'Press L4 now'), 'asks to press L4');
@@ -129,10 +135,10 @@ const check = (ok, what) => { console.log((ok ? 'ok    ' : 'FAIL  ') + what); if
   await page.keyboard.press('Escape');
   check(await waitOptions(/^(?!.*--map)/), 'reset, with the pointer');
 
-  fs.writeFileSync(path.join(dir, 'options'), '--id 1234:abcd --no-rumble --x360\n');
+  fs.writeFileSync(path.join(dir, 'options'), '--id 1234:abcd --no-rumble --x360 --map guide:none\n');
   check(await waitText('#pad-name', 'Xbox 360'), 'picks up changes made elsewhere');
   await row('Swap'); await key('ArrowRight');
-  check(await waitOptions(/^--pad 360 --swap-ab --rumble 0 --id 1234:abcd$/), 'keeps options it has no control for');
+  check(await waitOptions(/^--pad 360 --guide off --guide-hold off --swap-ab --rumble 0 --id 1234:abcd$/), 'keeps options it has no control for');
 
   await page.evaluate(() => { const b = Array.from({ length: 17 }, () => ({ pressed: false, value: 0 }));
     b[0] = { pressed: true, value: 1 }; window.pad = { mapping: 'standard', buttons: b, axes: [1, 0, 0, 0] }; });
