@@ -77,7 +77,7 @@ static const struct identity XBOX_SERIES = { "Microsoft Xbox Series S|X Controll
 static const struct identity XBOX_360 = { "Microsoft X-Box 360 pad", 0x028e, 0x0114, 255 };
 static const struct identity *identity = &XBOX_SERIES;
 
-static int verbose, opt_rumble = 1, opt_dinput = 1, opt_all;
+static int verbose, opt_rumble = 1, opt_dinput = 1, opt_all, opt_home;
 static struct { unsigned vid, pid; } extra_ids[MAX_EXTRA_IDS];
 static int n_extra_ids;
 static volatile sig_atomic_t stopping;
@@ -329,6 +329,7 @@ struct pad {
 	int tries, seen, dead;
 	int64_t last_wake, last_report, in_retry;
 	uint8_t motor[2];       /* last strong/weak sent */
+	int home_held;          /* --home-button: Xbox button is down */
 
 	/* D-input */
 	struct input_absinfo abs[ABS_CNT];
@@ -406,11 +407,38 @@ static void pad_destroy(struct pad *p)
 	logmsg("player %d: virtual pad removed", p->player);
 }
 
+/* Open the TV's Home screen. Its answer goes to the log, like all output of the child. */
+static void go_home(void)
+{
+	static const char *const paths[] = { "/usr/bin/luna-send", "/usr/sbin/luna-send" };
+	int i;
+
+	if (fork())
+		return;
+	signal(SIGCHLD, SIG_DFL);
+	alarm(10);                      /* survives exec: never leave a stuck process behind */
+	dup2(2, 1);
+	for (i = 0; i < 2; i++)
+		execl(paths[i], "luna-send", "-n", "1", "luna://com.webos.applicationManager/launch",
+		      "{\"id\":\"com.webos.app.home\"}", (char *)NULL);
+	logmsg("cannot run luna-send: %s", strerror(errno));
+	_exit(127);
+}
+
 /* Publish whatever changed since the last call. */
 static void pad_flush(struct pad *p)
 {
 	struct event ev[N_STATE + 1];
 	int i, n = 0;
+
+	if (opt_home) {                 /* webOS answers the Xbox button by opening the Xbox app */
+		if (p->state[K_MODE] && !p->home_held) {
+			logmsg("player %d: Xbox button, opening Home", p->player);
+			go_home();
+		}
+		p->home_held = p->state[K_MODE];
+		p->state[K_MODE] = 0;
+	}
 
 	memset(ev, 0, sizeof ev);
 	for (i = 0; i < N_STATE; i++) {
@@ -1064,6 +1092,7 @@ static int run(void)
 	signal(SIGINT, on_signal);
 	signal(SIGHUP, SIG_IGN);
 	signal(SIGPIPE, SIG_IGN);
+	signal(SIGCHLD, SIG_IGN);       /* reap go_home() children automatically */
 	uev = open_uevents();
 	logmsg("8bitdo-driver %s started", VERSION);
 
@@ -1243,6 +1272,7 @@ static void usage(void)
 	      "  --id VID:PID      also handle this USB device (hex; repeatable)\n"
 	      "  --all             handle Xbox 360-type pads of every vendor\n"
 	      "  --x360            appear as an Xbox 360 pad instead of an Xbox Series one\n"
+	      "  --home-button     Xbox button opens the TV's Home screen; apps do not see it\n"
 	      "  --no-rumble       do not offer rumble to apps\n"
 	      "  --no-dinput       leave adapters in D-input mode alone\n"
 	      "  --version\n", stderr);
@@ -1262,6 +1292,8 @@ int main(int argc, char **argv)
 			verbose = 1;
 		} else if (!strcmp(a, "--all")) {
 			opt_all = 1;
+		} else if (!strcmp(a, "--home-button")) {
+			opt_home = 1;
 		} else if (!strcmp(a, "--x360")) {
 			identity = &XBOX_360;
 		} else if (!strcmp(a, "--no-rumble")) {

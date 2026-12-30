@@ -29,6 +29,9 @@ depmod -b $R "$KVER-generic"
 cp "$(find "$KROOT" -name busybox -type f)" build/e2e bin/8bitdo-driver-* $R/bin/
 mkdir $R/repo
 cp -r install.sh uninstall.sh 8bitdo-start bin tests $R/repo/
+mkdir -p $R/usr/bin
+printf '#!/bin/sh\necho "$*" >> /tmp/luna\n' > $R/usr/bin/luna-send
+chmod +x $R/usr/bin/luna-send
 cat > $R/init <<'INIT'
 #!/bin/busybox sh
 /bin/busybox --install -s /bin
