@@ -327,16 +327,27 @@ static int axis_value(int a, int v)
 	return v < identity->stick_min ? identity->stick_min : v;
 }
 
-/* --map: buttons a standard pad does not have (paddles, extra shoulder buttons), and what they
- * should do. Named by where they appear, because that differs between models: "x14.0" is byte
- * 14, bit 0 of an X-input report, "k2c0" the kernel's key code 0x2c0 in D-input mode. */
-#define MAX_MAPS 8
-struct source {
-	char kind;              /* 'x' or 'k' */
-	uint16_t pos;           /* byte * 8 + bit, or key code */
+/* --map: what a button does instead of its usual function. */
+static const struct button { const char *name; int to, value; } BUTTONS[] = {
+	{ "a", K_A, 1 }, { "b", K_B, 1 }, { "x", K_X, 1 }, { "y", K_Y, 1 },
+	{ "lb", K_TL, 1 }, { "rb", K_TR, 1 }, { "lt", A_Z, 255 }, { "rt", A_RZ, 255 },
+	{ "back", K_SELECT, 1 }, { "start", K_START, 1 }, { "guide", K_MODE, 1 },
+	{ "l3", K_THUMBL, 1 }, { "r3", K_THUMBR, 1 }, { "up", A_HY, -1 }, { "down", A_HY, 1 },
+	{ "left", A_HX, -1 }, { "right", A_HX, 1 },
 };
-static struct { struct source from; int to, value; } maps[MAX_MAPS];
+#define N_BUTTONS ((int)(sizeof BUTTONS / sizeof *BUTTONS))
+
+/* Buttons a standard pad does not have (L4, R4, paddles) are named by where they appear,
+ * because that differs between models: "x14.0" is byte 14, bit 0 of an X-input report,
+ * "k2c0" the kernel's key code 0x2c0 in D-input mode. */
+#define MAX_MAPS 32
+struct source {
+	char kind;              /* 'x' or 'k', or 'b' for a standard button */
+	uint16_t pos;           /* byte * 8 + bit, key code, or index in BUTTONS */
+};
+static struct { struct source from; int to; } maps[MAX_MAPS];     /* to: in BUTTONS, or -1 */
 static int n_maps;
+static uint32_t remapped;       /* bit per BUTTONS entry: it is the source of a map */
 #define XINPUT_LEN 20
 /* Bits of the X-input report without a defined meaning. */
 #define SPARE_BIT(pos) ((pos) == 3 * 8 + 3 || ((pos) >= 14 * 8 && (pos) < XINPUT_LEN * 8))
@@ -379,7 +390,7 @@ struct pad {
 	uint8_t motor[2];       /* last strong/weak sent */
 	int guide_held;          /* --guide: button is down, since guide_since */
 	int64_t guide_since;
-	uint8_t mapped;         /* which entries of maps[] are pressed */
+	uint32_t mapped;        /* which entries of maps[] are pressed */
 	uint8_t spare[XINPUT_LEN];      /* last report's spare bits */
 	int64_t guide_sent;      /* when it was passed on to apps, 0 = it is not */
 
@@ -505,8 +516,8 @@ static void guide_action(void)
 
 /* --guide: decide what a press of the Guide (Xbox) button means. webOS answers it by opening the
  * Xbox app, so a short press is hidden and the chosen action runs when it is released. A hold is passed on,
- * because streaming apps open their menu with it. */
-static void guide_button(struct pad *p, int down)
+ * because streaming apps open their menu with it. Returns what apps should see. */
+static int guide_button(struct pad *p, int down)
 {
 	int64_t now = now_ms();
 
@@ -524,7 +535,7 @@ static void guide_button(struct pad *p, int down)
 		p->guide_sent = now;
 	if (!down && p->guide_sent && now - p->guide_sent >= GUIDE_MIN_MS)
 		p->guide_sent = 0;
-	p->state[K_MODE] = p->guide_sent != 0;
+	return p->guide_sent != 0;
 }
 
 /* Remember the extra button pressed last, for the settings app's "press the button" step. */
@@ -552,14 +563,55 @@ static void note_extra(char kind, int pos)
 		logmsg("extra button %s pressed", name);
 }
 
-static int mapped_to(const struct pad *p, int to)
+/* How far a standard button is pressed: 0 to 255 for triggers, else 0 or 1. */
+static int button_state(const struct pad *p, int b)
 {
-	int i;
+	int v = p->state[BUTTONS[b].to];
 
-	for (i = 0; i < n_maps; i++)
-		if (p->mapped >> i & 1 && maps[i].to == to)
-			return 1;
-	return 0;
+	return BUTTONS[b].to == A_HX || BUTTONS[b].to == A_HY ? v == BUTTONS[b].value : v;
+}
+
+/* Press button b in out[], with a trigger's own strength if it has one. */
+static void press(int *out, int b, int strength)
+{
+	const struct button *t = &BUTTONS[b];
+	int v = t->value;
+
+	if (t->to == A_Z || t->to == A_RZ) {
+		v = strength;
+		if (v < out[t->to])
+			v = out[t->to];
+	}
+	out[t->to] = v;
+}
+
+/* Apply the button assignments: what was pressed on the controller to what apps get. */
+static void assign_buttons(const struct pad *p, int *out)
+{
+	int i, v;
+
+	memset(out, 0, N_STATE * sizeof *out);
+	for (i = A_X; i < A_Z; i++)
+		out[i] = p->state[i];
+	for (i = 0; i < N_BUTTONS; i++) {
+		if (remapped >> i & 1 || !(v = button_state(p, i)))
+			continue;
+		press(out, opt_swap && i < 4 ? i ^ 1 : i, v);
+	}
+	for (i = 0; i < n_maps; i++) {
+		int analog = 0;
+		if (maps[i].from.kind == 'b') {
+			v = button_state(p, maps[i].from.pos);
+			analog = BUTTONS[maps[i].from.pos].value == 255;
+			/* a trigger acts as a button only once it is clearly pulled */
+			if (analog && maps[i].to >= 0 && BUTTONS[maps[i].to].value != 255 && v < TRIGGER_KEY_AT)
+				v = 0;
+		} else {
+			v = p->mapped >> i & 1;
+		}
+		if (v && maps[i].to >= 0)
+			press(out, maps[i].to, analog ? v : 255);
+	}
 }
 
 /* Ignore a stick near its centre, and stretch the rest so that the full range remains. */
@@ -585,20 +637,9 @@ static void pad_flush(struct pad *p)
 	struct event ev[N_STATE + 3];   /* trigger buttons and EV_SYN come on top */
 	int out[N_STATE], i, n = 0;
 
+	assign_buttons(p, out);
 	if (opt_guide != GUIDE_PASS)
-		guide_button(p, p->state[K_MODE] || mapped_to(p, K_MODE));
-	memcpy(out, p->state, sizeof out);
-	if (opt_guide == GUIDE_PASS)
-		out[K_MODE] |= mapped_to(p, K_MODE);
-	if (opt_swap) {
-		out[K_A] = p->state[K_B];
-		out[K_B] = p->state[K_A];
-		out[K_X] = p->state[K_Y];
-		out[K_Y] = p->state[K_X];
-	}
-	for (i = 0; i < n_maps; i++)
-		if (p->mapped >> i & 1 && maps[i].to != K_MODE)
-			out[maps[i].to] = maps[i].value;
+		out[K_MODE] = guide_button(p, out[K_MODE]);
 	if (opt_deadzone) {
 		dead_zone(&out[A_X], &out[A_Y]);
 		dead_zone(&out[A_RX], &out[A_RY]);
@@ -733,7 +774,7 @@ static void xinput_report(struct pad *p, const uint8_t *d, int n)
 		p->mapped = 0;
 		for (i = 0; i < n_maps; i++)
 			if (maps[i].from.kind == 'x' && BIT(d, maps[i].from.pos))
-				p->mapped |= 1 << i;
+				p->mapped |= 1u << i;
 	}
 	pad_flush(p);
 }
@@ -928,7 +969,7 @@ static void dinput_publish(struct pad *p)
 	p->mapped = 0;
 	for (i = 0; i < n_maps; i++)
 		if (maps[i].from.kind == 'k' && BIT(p->held, maps[i].from.pos))
-			p->mapped |= 1 << i;
+			p->mapped |= 1u << i;
 	s[A_X] = stick(p, ABS_X);
 	s[A_Y] = stick(p, ABS_Y);
 	s[A_RX] = stick(p, rxy ? ABS_RX : ABS_Z);
@@ -1323,7 +1364,6 @@ static int run(void)
 			if (p->ufd >= 0 && p->expires && now >= p->expires)
 				pad_destroy(p);
 			if (p->guide_held || p->guide_sent) {
-				p->state[K_MODE] = p->guide_held;
 				pad_flush(p);
 				timeout = timeout < 20 ? timeout : 20;
 			}
@@ -1535,7 +1575,7 @@ static void usage(void)
 	      "  status            the same in brief, as JSON\n"
 	      "  check             only check that the options are valid\n"
 	      "  --pad TYPE        controller to appear as: series (default), 360, dualsense, ds4, switch\n"
-	      "  --swap-ab         swap A with B and X with Y\n"
+	      "  --swap-ab         swap A with B and X with Y, except buttons set with --map\n"
 	      "  --deadzone N      ignore the inner N percent of the sticks (0-50)\n"
 	      "  --rumble N        rumble strength in percent (0-100, 0 = off)\n"
 	      "  -v, --verbose     log every input report\n"
@@ -1545,9 +1585,10 @@ static void usage(void)
 	      "  --guide ACTION    what a short press of the Guide (Xbox) button does; holding it\n"
 	      "                    always reaches apps. pass (default): nothing special, home: open\n"
 	      "                    the TV's Home screen, app:ID: open that app, off: ignore it\n"
-	      "  --map FROM:TO     what an extra button (paddle) does; repeatable. FROM is the name the\n"
-	      "                    log shows when it is pressed, e.g. x14.0 or k2c0. TO is a b x y lb rb\n"
-	      "                    lt rt back start guide l3 r3 up down left right\n"
+	      "  --map FROM:TO     make button FROM act as TO; repeatable. Buttons: a b x y lb rb lt rt back\n"
+	      "                    start guide l3 r3 up down left right. TO can also be none. For an extra\n"
+	      "                    button (L4, R4, paddle), FROM is the name the log shows when it is\n"
+	      "                    pressed, e.g. x14.0 or k2c0\n"
 	      "  --home-button     same as --guide home\n"
 	      "  --no-rumble       same as --rumble 0\n"
 	      "  --no-dinput       leave adapters in D-input mode alone\n"
@@ -1578,33 +1619,42 @@ static int set_identity(const char *id)
 	return 0;
 }
 
+static int find_button(const char *name, size_t len)
+{
+	int i;
+
+	for (i = 0; i < N_BUTTONS; i++)
+		if (strlen(BUTTONS[i].name) == len && !strncmp(BUTTONS[i].name, name, len))
+			return i;
+	return -1;
+}
+
 static int add_map(const char *s)
 {
-	static const struct { const char *name; int to, value; } targets[] = {
-		{ "a", K_A, 1 }, { "b", K_B, 1 }, { "x", K_X, 1 }, { "y", K_Y, 1 },
-		{ "lb", K_TL, 1 }, { "rb", K_TR, 1 }, { "lt", A_Z, 255 }, { "rt", A_RZ, 255 },
-		{ "back", K_SELECT, 1 }, { "start", K_START, 1 }, { "guide", K_MODE, 1 },
-		{ "l3", K_THUMBL, 1 }, { "r3", K_THUMBR, 1 }, { "up", A_HY, -1 }, { "down", A_HY, 1 },
-		{ "left", A_HX, -1 }, { "right", A_HX, 1 },
-	};
+	const char *to = strchr(s, ':');
 	unsigned byte, bit, code;
-	int i, len = 0;
+	int b, len = 0;
+	struct source from;
 
-	if (n_maps == MAX_MAPS)
+	if (n_maps == MAX_MAPS || !to)
 		return 0;
-	if (sscanf(s, "x%2u.%1u:%n", &byte, &bit, &len) == 2 && len && bit < 8 && SPARE_BIT(byte * 8 + bit))
-		maps[n_maps].from = (struct source){ 'x', byte * 8 + bit };
-	else if (len = 0, sscanf(s, "k%3x:%n", &code, &len) == 1 && len && code < KEY_CNT)
-		maps[n_maps].from = (struct source){ 'k', code };
+	if ((b = find_button(s, to - s)) >= 0)
+		from = (struct source){ 'b', b };
+	else if (sscanf(s, "x%2u.%1u%n", &byte, &bit, &len) == 2 && s + len == to && bit < 8 &&
+		 SPARE_BIT(byte * 8 + bit))
+		from = (struct source){ 'x', byte * 8 + bit };
+	else if (sscanf(s, "k%3x%n", &code, &len) == 1 && s + len == to && code < KEY_CNT)
+		from = (struct source){ 'k', code };
 	else
 		return 0;
-	for (i = 0; i < (int)(sizeof targets / sizeof *targets); i++)
-		if (!strcmp(s + len, targets[i].name)) {
-			maps[n_maps].to = targets[i].to;
-			maps[n_maps++].value = targets[i].value;
-			return 1;
-		}
-	return 0;
+	to++;
+	maps[n_maps].to = find_button(to, strlen(to));
+	if (maps[n_maps].to < 0 && strcmp(to, "none"))
+		return 0;
+	maps[n_maps++].from = from;
+	if (from.kind == 'b')
+		remapped |= 1u << from.pos;
+	return 1;
 }
 
 static int set_guide(const char *s)

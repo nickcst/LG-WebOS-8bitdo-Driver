@@ -4,10 +4,12 @@ Makes 8BitDo controllers work through their 2.4 GHz USB adapter on a **rooted** 
 Written for a 55QNED85A6C.
 
 > **Status:** version 1.3.0 is confirmed working on a 55QNED85A6C with an 8BitDo adapter that shows up as `2dc8:301c`
-> while idle. Other adapters, rumble and several players are only tested with emulated adapters in a VM.
+> while idle. Version 1.4.0 and its
+> settings app have only been tested in a VM and a desktop browser so far. Other adapters, rumble and several
+> players are untested on real hardware.
 
 It is one small static program: no Python, libraries or kernel modules needed on the TV. Apps see
-each controller as an Xbox Series X|S controller. Up to four adapters work at once.
+each controller as an Xbox Series X|S controller, or another type you choose. Up to four adapters work at once.
 
 ## What you need
 
@@ -38,18 +40,43 @@ each controller as an Xbox Series X|S controller. Up to four adapters work at on
 The driver starts right away and on every boot. The installer ends with a report of what the TV sees.
 `IDLE` in that report only means that the controller was not on yet.
 
-**Update:** run `git pull`, then the install command again.
+**Update:** run `git pull`, then the install command again. Your options are kept.
 **Uninstall:** run `sh uninstall.sh root@<tv-ip>`.
 
 An LG firmware update can remove root, and the driver with it.
 
-Options go after `--`, for example `sh install.sh root@<tv-ip> -- --no-rumble`:
+## Settings app
+
+![The settings app](docs/app.png)
+
+The app sets which controller apps see, what every button does, and the options below. It also
+installs, updates and removes the driver. In the project folder on your computer, run:
+
+```sh
+sh install-app.sh root@<tv-ip>
+```
+
+Then open **8BitDo Driver** on the TV. It needs webOS 25 or older: webOS 26 does not let apps use
+Homebrew Channel's root access. To remove the app, delete it like any other; the driver stays until
+you choose "Remove driver" in the app or run `uninstall.sh`.
+
+**L4, R4 and paddles:** in the button layout, choose the button and press it when asked. This works only
+if the controller sends the button to the TV, which many models do not do in X-input mode. The app
+tells you if nothing arrives.
+
+## Options
+
+Without the app, options go after `--`, for example `sh install.sh root@<tv-ip> -- --guide home`.
+They replace all options set before. Without `--`, an update keeps the current ones; a bare `--` resets them.
 
 | Option | Effect |
 |---|---|
-| `--home-button` | A short press of the Xbox button opens the TV's Home screen instead of the Xbox app, including one picked in [Home Chooser](https://github.com/webosbrew/home-chooser) on webOS 25. Holding it still reaches apps, for example to open a streaming app's menu; they no longer see short presses. |
-| `--x360` | Appear as an Xbox 360 controller instead; try this if an app does not recognise the pad |
-| `--no-rumble` | Do not offer rumble to apps |
+| `--pad TYPE` | Controller that apps see: `series` (default), `360`, `dualsense`, `ds4` or `switch` |
+| `--guide ACTION` | Short press of the Guide (Xbox) button: `pass` leaves it to the TV (default), `home` opens the Home screen, including one picked in [Home Chooser](https://github.com/webosbrew/home-chooser), `app:ID` opens an app, `off` does nothing. Except with `pass`, holding it still reaches apps, for example to open a streaming app's menu. |
+| `--map FROM:TO` | Make a button act as another one; repeatable. Buttons: `a b x y lb rb lt rt back start guide l3 r3 up down left right`; `TO` can also be `none`. For an extra button, `FROM` is the name the log shows when it is pressed, such as `x14.0` or `k2c0`. |
+| `--swap-ab` | Swap A with B and X with Y |
+| `--deadzone N` | Ignore the inner N percent of the sticks (0 to 50) |
+| `--rumble N` | Rumble strength in percent; 0 turns it off |
 | `--no-dinput` | Leave adapters in D-input mode alone |
 | `--id VID:PID` | Also handle this USB device (hex) |
 | `--all` | Handle Xbox 360-type pads of every vendor |
@@ -93,10 +120,12 @@ Not supported: Switch mode, and 8BitDo's Xbox-licensed models, which use a diffe
 pip install ziglang
 make          # builds bin/ for 32- and 64-bit ARM
 make test     # needs qemu-system-aarch64, zstd, cpio, kmod, dpkg, curl
+make ipk      # builds dist/8bitdo-driver.ipk, needs Node.js
+make test-app # needs Node.js with playwright
 ```
 
 `make test` boots a VM for each binary and checks the driver against emulated USB adapters, then
-the installer.
+the installer. `make test-app` drives the settings app in Chromium with remote-control keys.
 
 The wake-up behaviour was first documented by
 [webos-ultimate2c-bridge](https://github.com/rohankmr414/webos-ultimate2c-bridge). No code is shared.

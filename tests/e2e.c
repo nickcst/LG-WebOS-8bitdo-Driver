@@ -573,6 +573,30 @@ int main(int argc, char **argv)
 	      waitpid(start(argv[1], "check", "--map x14.0:zz"), &st, 0) > 0 && WEXITSTATUS(st) == 2 &&
 	      waitpid(start(argv[1], "check", "--map k2c0:lb"), &st, 0) > 0 && !WEXITSTATUS(st), "check validates --map");
 
+	/* --- remapping standard buttons */
+	a->awake = 0;
+	drv = start(argv[1], "run", "--map a:b --map b:a --map lt:rt --map rb:lt --map up:y --map start:none "
+		    "--map x:guide --map guide:l3 --map rt:lb");
+	CHECK(WAIT(npads() == 1 && a->awake, 6000), "starts with standard buttons remapped");
+	fd = open_pad(0);
+	static const uint8_t r1[20] = { 0, 20, 0x11, 0x12, 100 };       /* up, start, A, RB, LT part way */
+	static const uint8_t r2[20] = { 0, 20, 0x02, 0x64, 0, 10 };     /* down, B, X, guide, RT barely */
+	report(a, r1, 20);
+	CHECK(WAIT(key(fd, BTN_B), 2000) && !key(fd, BTN_A), "A acts as B");
+	CHECK(ax(fd, ABS_RZ) == 401 && ax(fd, ABS_Z) == 1023, "LT acts as RT with its strength, RB as a full LT");
+	CHECK(key(fd, BTN_Y) && !ax(fd, ABS_HAT0Y) && !key(fd, BTN_START) && !key(fd, BTN_TR), "up acts as Y, start does nothing");
+	report(a, r2, 20);
+	CHECK(WAIT(key(fd, BTN_A), 2000) && !key(fd, BTN_B) && !key(fd, BTN_Y), "B acts as A");
+	CHECK(key(fd, BTN_MODE) && key(fd, BTN_THUMBL) && !key(fd, BTN_X), "X acts as guide, guide as left stick click");
+	CHECK(ax(fd, ABS_HAT0Y) == 1 && !key(fd, BTN_TL) && !ax(fd, ABS_RZ), "down unchanged, RT barely pulled is not a press");
+	report(a, none, 20);
+	CHECK(WAIT(!key(fd, BTN_A), 2000) && !key(fd, BTN_MODE) && !ax(fd, ABS_HAT0Y), "released");
+	close(fd);
+	kill(drv, SIGTERM);
+	waitpid(drv, &st, 0);
+	CHECK(waitpid(start(argv[1], "check", "--map a:"), &st, 0) > 0 && WEXITSTATUS(st) == 2 &&
+	      waitpid(start(argv[1], "check", "--map zz:a"), &st, 0) > 0 && WEXITSTATUS(st) == 2, "check rejects unknown buttons");
+
 	/* --- Guide button opens an app, or nothing */
 	static const uint8_t guide_press[20] = { 0, 20, 0, 0x04 };
 	for (int i = 0; i < 2; i++) {

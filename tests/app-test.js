@@ -1,0 +1,173 @@
+// Drives the settings app in Chromium with remote-control keys. Commands the app sends run for
+// real in a temporary directory, with the real 8bitdo-start and a native build of the driver.
+const fs = require('fs'), os = require('os'), path = require('path');
+const { spawnSync } = require('child_process');
+const { chromium } = require('playwright');
+
+const repo = path.join(__dirname, '..');
+const shots = path.join(repo, 'build', 'shots');
+const EXTRA = '/tmp/8bitdo-driver.extra';
+const VERSION = /VERSION = "(.*)"/.exec(fs.readFileSync(path.join(repo, 'build/app/version.js'), 'utf8'))[1];
+let failed = 0;
+const check = (ok, what) => { console.log((ok ? 'ok    ' : 'FAIL  ') + what); if (!ok) failed++; };
+
+(async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'app-test-')), dir = path.join(tmp, 'var/lib/webosbrew/8bitdo');
+  const tv = { commands: [], state: 'xinput', version: null, reply: null };
+  fs.mkdirSync(dir, { recursive: true });
+  fs.mkdirSync(shots, { recursive: true });
+  fs.rmSync(EXTRA, { force: true });
+  const setUp = () => {
+    fs.copyFileSync(path.join(repo, '8bitdo-start'), path.join(dir, '8bitdo-start'));
+    // "run" would need a TV
+    fs.writeFileSync(path.join(dir, '8bitdo-driver'),
+      `#!/bin/sh\n[ "$1" = run ] && exit 0\nexec ${repo}/build/native/8bitdo-driver "$@"\n`, { mode: 0o755 });
+    fs.writeFileSync(path.join(dir, 'options'), '');
+  };
+  const options = () => fs.readFileSync(path.join(dir, 'options'), 'utf8').trim();
+
+  const browser = await chromium.launch();
+  const page = await browser.newPage({ viewport: { width: 1920, height: 1080 } });
+  page.on('pageerror', e => check(false, 'page error: ' + e.message));
+  await page.exposeFunction('tvExec', command => {
+    tv.commands.push(command);
+    if (tv.reply) return tv.reply;
+    if (/listApps/.test(command)) return { returnValue: true, stdoutString: JSON.stringify({ returnValue: true, apps: [
+      { id: 'com.example.tv', title: 'Zebra TV' }, { id: 'com.example.game', title: 'Arcade' }, { id: 'hidden', title: 'Hidden', visible: false }] }) };
+    if (/\/install\.sh/.test(command)) { setUp(); return { returnValue: true, stdoutString: 'Installed' }; }
+    if (/\/uninstall\.sh/.test(command)) { fs.rmSync(dir, { recursive: true }); fs.mkdirSync(dir); return { returnValue: true, stdoutString: '' }; }
+    const r = spawnSync('sh', ['-c', command.split('/var/lib/webosbrew/8bitdo').join(dir)], { encoding: 'utf8' });
+    if (r.status) return { returnValue: false, errorText: 'exit ' + r.status, stdoutString: r.stdout, stderrString: r.stderr };
+    if (/8bitdo-start status/.test(command) && /"driver"/.test(r.stdout)) {
+      const s = JSON.parse(r.stdout);           // throws if the real output is not JSON
+      Object.assign(s.driver, { running: true, adapters: [{ port: '1-1', id: '2dc8:310a', product: 'x', state: tv.state }] });
+      if (tv.version) s.driver.version = tv.version;
+      r.stdout = JSON.stringify(s);
+    }
+    return { returnValue: true, stdoutString: r.stdout };
+  });
+  await page.addInitScript(() => {
+    window.PalmServiceBridge = function () {};
+    window.PalmServiceBridge.prototype.call = function (uri, args) {
+      if (uri !== 'luna://org.webosbrew.hbchannel.service/exec') throw new Error(uri);
+      window.tvExec(JSON.parse(args).command).then(r => this.onservicecallback(JSON.stringify(r)));
+    };
+    window.pad = null;
+    navigator.getGamepads = () => [null, window.pad];
+  });
+  const key = async (...names) => { for (const n of names) await page.keyboard.press(n); };
+  const text = s => page.locator(s).innerText();
+  const waitText = (s, t) => page.locator(s, { hasText: t }).first().waitFor({ timeout: 8000 }).then(() => true, () => false);
+  const waitOptions = async re => { for (let i = 0; i < 50; i++) { if (re.test(options())) return true; await page.waitForTimeout(100); } console.log('      options: ' + options()); return false; };
+  const shot = name => page.waitForTimeout(250).then(() => page.screenshot({ path: path.join(shots, name + '.png') }));
+  const focused = () => page.evaluate(() => { const e = document.querySelector('#dialog:not([hidden]) .focus') || document.querySelector('.focus'); return e.innerText; });
+  const row = async label => { for (let i = 0; i < 12; i++) await key('ArrowUp'); for (let i = 0; i < 12 && !(await focused()).startsWith(label); i++) await key('ArrowDown'); };
+
+  await page.goto('file://' + path.join(repo, 'build/app/index.html'));
+  check(await waitText('.setup h2', 'Install the driver'), 'offers to install the driver');
+  await shot('install');
+  await key('Enter');
+  check(await waitText('.row b', 'Guide button'), 'shows the settings after installing');
+  check(tv.commands.some(c => c.includes(`'${repo}/build/app/driver'/install.sh`)), 'installs the driver from the app\'s own folder');
+  check((await text('#status')) === 'Controller connected', 'shows the connection');
+
+  await key('ArrowRight', 'ArrowRight');
+  check(await waitOptions(/^--pad dualsense$/), 'saves the controller type once');
+  check(tv.commands.filter(c => / set /.test(c)).length === 1, 'waits for quick changes to settle');
+  await shot('dualsense');
+  for (const [n, k] of [['ds4', 'ArrowRight'], ['switch', 'ArrowRight'], ['360', 'ArrowLeft'], ['series', 'ArrowLeft']]) {
+    if (n === '360') await key('ArrowLeft', 'ArrowLeft');
+    await key(k); await shot(n);
+  }
+  check(await waitOptions(/^--pad series$/), 'back to Xbox Series');
+
+  await row('Guide button');
+  await key('ArrowRight');
+  check(await waitOptions(/--guide home/), 'Guide: TV Home');
+  await key('ArrowRight');
+  await waitText('.item', 'Arcade');
+  check((await page.locator('.item').allInnerTexts()).join() === 'Arcade,Zebra TV', 'lists the apps in order, without hidden ones');
+  await key('ArrowDown', 'Enter');
+  check(await waitOptions(/--guide app:com\.example\.tv/) && /Zebra TV/.test(await focused()), 'Guide: open an app');
+  await key('ArrowRight');
+  check(await waitOptions(/--guide off/), 'Guide: nothing');
+  await key('ArrowLeft', 'ArrowLeft'); await page.waitForTimeout(200);
+  await waitText('.item', 'Arcade'); await page.keyboard.press('Escape');
+  check(!(await page.locator('#dialog').isVisible()), 'Back closes the app list');
+
+  await row('Swap'); await key('ArrowRight');
+  await row('Rumble'); await key('ArrowLeft', 'ArrowLeft');
+  await row('Stick'); await key('ArrowRight', 'ArrowRight');
+  check(await waitOptions(/--swap-ab --deadzone 10 --rumble 50/), 'swap, dead zone and rumble');
+
+  await row('Button layout'); await key('Enter');
+  check(/^A\s+B$/.test(await focused()), 'the layout shows swapped buttons');
+  await shot('layout');
+  const cut = await page.evaluate(() => { const l = document.querySelector('.list'); return l.scrollHeight - l.clientHeight; });
+  check(cut <= 0, 'the whole layout fits on the screen');
+  await key('Enter'); await shot('assign');
+  check((await focused()) === 'Standard', 'an unchanged button is standard');
+  await key('ArrowUp', 'ArrowUp', 'ArrowUp', 'ArrowUp', 'ArrowRight', 'Enter');  // Y
+  check(await waitOptions(/--map a:y/), 'A acts as Y');
+  check(/^A\s+Y$/.test(await focused()), 'and the layout shows it');
+  await key('ArrowDown', 'ArrowDown', 'ArrowDown', 'ArrowDown', 'ArrowRight');
+  check((await focused()).startsWith('L4'), 'L4 is in the layout');
+  await key('Enter');
+  check(await waitText('.box h2', 'Press L4 now'), 'asks to press L4');
+  await page.waitForTimeout(900); await shot('learn');
+  fs.writeFileSync(EXTRA, 'x14.0 1\n');
+  check(await waitText('.box h2', 'L4 acts as'), 'recognises the press');
+  await key('ArrowUp', 'ArrowUp', 'ArrowUp', 'ArrowUp', 'Enter');
+  check(await waitOptions(/--map a:y --map x14\.0:(a|x)$/), 'L4 is assigned');
+  await page.waitForTimeout(300); await shot('layout-changed');
+  await page.keyboard.press('Escape');
+  await page.reload();
+  await waitText('.row b', 'Guide button');
+  await row('Button layout'); await key('Enter');
+  check((await page.locator('.item.changed').allInnerTexts()).some(t => t.startsWith('L4')), 'remembers L4 after a restart');
+  await page.locator('.item', { hasText: 'Reset all' }).click();
+  await page.keyboard.press('Escape');
+  check(await waitOptions(/^(?!.*--map)/), 'reset, with the pointer');
+
+  fs.writeFileSync(path.join(dir, 'options'), '--id 1234:abcd --no-rumble --x360\n');
+  check(await waitText('#pad-name', 'Xbox 360'), 'picks up changes made elsewhere');
+  await row('Swap'); await key('ArrowRight');
+  check(await waitOptions(/^--pad 360 --swap-ab --rumble 0 --id 1234:abcd$/), 'keeps options it has no control for');
+
+  await page.evaluate(() => { const b = Array.from({ length: 17 }, () => ({ pressed: false, value: 0 }));
+    b[0] = { pressed: true, value: 1 }; window.pad = { mapping: 'standard', buttons: b, axes: [1, 0, 0, 0] }; });
+  await page.waitForTimeout(150);
+  check(await page.evaluate(() => document.querySelector('#art [data-b="0"]').classList.contains('on') &&
+    /translate\(13/.test(document.querySelector('#art [data-b="10"]').getAttribute('transform'))), 'shows live input');
+  await shot('live');
+
+  await row('Diagnostics'); await key('Enter');
+  check(await waitText('.log', 'Log:'), 'diagnostics');
+  await key('Enter');
+  tv.state = 'idle';
+  check(await waitText('#status', 'Turn the controller on'), 'notices that the controller is off');
+
+  await row('Remove'); await key('Enter'); await shot('remove');
+  check((await focused()) === 'Keep it', 'removing asks first, with the safe answer focused');
+  await key('ArrowRight', 'Enter');
+  check(await waitText('.setup h2', 'Install the driver'), 'removes the driver');
+
+  setUp(); tv.version = '1.3.9';
+  await page.reload();
+  check(await waitText('.setup h2', 'Update the driver'), 'offers to update an older driver (bundled ' + VERSION + ')');
+  fs.writeFileSync(path.join(dir, '8bitdo-start'), 'case "$1" in\nstart) ;;\nesac\n');
+  await page.reload();
+  check(await waitText('.setup h2', 'Update the driver'), 'also a driver from before the app');
+  tv.reply = { returnValue: false, errorText: 'Denied method call "exec" for category "/"' };
+  await page.reload();
+  check(await waitText('.setup h2', 'Homebrew Channel refused'), 'explains denied access');
+  tv.reply = { returnValue: false, errorText: 'Service does not exist: org.webosbrew.hbchannel.service.' };
+  await page.reload();
+  check(await waitText('.setup h2', 'Homebrew Channel is not available'), 'explains a missing Homebrew Channel');
+
+  await browser.close();
+  fs.rmSync(tmp, { recursive: true });
+  fs.rmSync(EXTRA, { force: true });
+  console.log(failed ? 'APP FAILED' : 'APP PASSED');
+  process.exit(failed ? 1 : 0);
+})().catch(e => { console.error(e); process.exit(1); });
