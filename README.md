@@ -9,21 +9,39 @@ Written for a 55QNED85A6C.
 It is one small static program: no Python, libraries or kernel modules needed on the TV. Apps see
 each controller as a standard "Microsoft X-Box 360 pad". Up to four adapters work at once.
 
+## What you need
+
+- An LG webOS TV **rooted** with
+  [Homebrew Channel](https://github.com/webosbrew/webos-homebrew-channel), with its SSH server turned on.
+- The TV's IP address (in the TV's network settings) and its root SSH password.
+- An 8BitDo controller with its 2.4 GHz USB adapter.
+- A computer on the same network. On Windows, install [Git for Windows](https://git-scm.com/download/win)
+  and run the commands in **Git Bash**. On macOS and Linux, use the normal terminal.
+
 ## Install
 
-The TV must be rooted with [Homebrew Channel](https://github.com/webosbrew/webos-homebrew-channel)
-and have SSH enabled.
-
-1. **Remove any other 8BitDo bridge or driver first** and reboot the TV. Two of them fight over the adapter.
-2. Plug the adapter into the TV and turn the controller on, in **X-input** mode if it has a mode switch.
-3. On a computer (Linux, macOS, or WSL/Git Bash on Windows), in this folder:
+1. **Uninstall any other 8BitDo driver or bridge** from the TV and reboot it. Two drivers fight over the adapter.
+2. Plug the adapter into the TV.
+3. On the computer, run this with your TV's IP address instead of `<tv-ip>`:
 
    ```sh
+   git clone https://github.com/nickcst/LG-WebOS-8bitdo-Driver
+   cd LG-WebOS-8bitdo-Driver
    sh install.sh root@<tv-ip>
    ```
 
-The driver starts right away and on every boot. The installer ends with a report of what the TV
-sees. To remove it: `sh uninstall.sh root@<tv-ip>`.
+   Type `yes` if asked about the host's authenticity, then the TV's root password. Nothing appears
+   while you type the password.
+4. Set the controller to **2.4G** (not Bluetooth), in X-input mode if it has a mode switch, and turn it
+   on. The D-pad should now move the focus on the TV's Home screen.
+
+The driver starts right away and on every boot. The installer ends with a report of what the TV sees.
+`IDLE` in that report only means that the controller was not on yet.
+
+**Update:** run `git pull`, then the install command again.
+**Uninstall:** run `sh uninstall.sh root@<tv-ip>`.
+
+An LG firmware update can remove root, and the driver with it.
 
 Options go after `--`, for example `sh install.sh root@<tv-ip> -- --no-rumble`:
 
@@ -80,3 +98,7 @@ the installer.
 
 The wake-up behaviour was first documented by
 [webos-ultimate2c-bridge](https://github.com/rohankmr414/webos-ultimate2c-bridge). No code is shared.
+
+## License and disclaimer
+
+[MIT](LICENSE). Use at your own risk. This project is not affiliated with LG or 8BitDo.
