@@ -1,6 +1,6 @@
 # Cross-compiles static binaries with zig (pip install ziglang, or a zig on the PATH).
 ZIG     ?= $(shell command -v zig >/dev/null 2>&1 && echo zig || echo python3 -m ziglang)
-VERSION ?= 1.1.0
+VERSION ?= 1.3.0
 CFLAGS   = -std=gnu11 -O2 -Wall -Wextra -Wno-gnu-variable-sized-type-not-at-end -static -s -DVERSION='"$(VERSION)"'
 
 all: bin/8bitdo-driver-armv7 bin/8bitdo-driver-aarch64

@@ -328,6 +328,26 @@ static int looks_like(int fd, const char *name, int product, int trigger_max)
 	return !strcmp(n, name) && id.vendor == 0x045e && id.product == product && a.maximum == trigger_max;
 }
 
+/* Calls recorded by the stand-in luna-send (see run-vm.sh). */
+static int luna_calls(const char *call)
+{
+	char b[1024] = "", *q = b;
+	int fd = open("/tmp/luna", O_RDONLY), n = 0;
+
+	if (fd < 0)
+		return 0;
+	if (read(fd, b, sizeof b - 1) < 0) { }
+	close(fd);
+	while ((q = strstr(q, call)))
+		n++, q++;
+	return n;
+}
+
+#define HOME_CALL "-n 1 luna://com.webos.applicationManager/launchDefaultApp " \
+	"{\"category\":\"home\",\"params\":{\"activateType\":\"home\",\"launchType\":\"homeKey\"}}\n"
+#define LG_HOME_CALL "-n 1 luna://com.webos.applicationManager/launch {\"id\":\"com.webos.app.home\"}\n"
+#define home_calls() luna_calls(HOME_CALL)
+
 static pid_t start(const char *bin, const char *a1, const char *a2)
 {
 	pid_t p = fork();
@@ -370,6 +390,9 @@ int main(int argc, char **argv)
 	CHECK(a->led == 2 && a->caps >= 2, "LED is player 1, capability requests sent");
 	fd = open_pad(0);
 	CHECK(looks_like(fd, "Microsoft Xbox Series S|X Controller", 0x0b12, 1023), "looks like an Xbox Series pad");
+	static const uint8_t guide[20] = { 0, 20, 0, 0x04 }, guide_a[20] = { 0, 20, 0, 0x14 };
+	report(a, guide, 20);
+	CHECK(WAIT(key(fd, BTN_MODE), 2000) && !home_calls(), "Xbox button reaches apps by default");
 	report(a, press, 20);
 	CHECK(WAIT(key(fd, BTN_A), 2000), "A pressed");
 	CHECK(key(fd, BTN_START) && key(fd, BTN_TL) && !key(fd, BTN_B) && !key(fd, BTN_TR), "other buttons");
@@ -460,6 +483,59 @@ int main(int argc, char **argv)
 	kill(drv, SIGTERM);
 	waitpid(drv, &st, 0);
 	CHECK(WAIT(driver_of("xpad"), 3000), "adapter is handed back to xpad on exit");
+
+	/* --- Xbox button opens Home */
+	a->awake = 0;
+	drv = start(argv[1], "run", "--home-button");
+	CHECK(WAIT(npads() == 1 && a->awake, 6000), "starts with --home-button");
+	fd = open_pad(0);
+	report(a, guide, 20);
+	report(a, guide_a, 20);
+	CHECK(WAIT(key(fd, BTN_A), 1000) && !key(fd, BTN_MODE) && !home_calls(), "Xbox press is held back");
+	report(a, none, 20);
+	CHECK(WAIT(home_calls() == 1, 3000) && !key(fd, BTN_MODE), "short press opens Home, hidden from apps");
+	report(a, guide, 20);
+	ms(50);
+	report(a, none, 20);
+	CHECK(WAIT(home_calls() == 2, 3000), "second press opens Home again");
+	ms(500);
+	CHECK(!luna_calls(LG_HOME_CALL), "LG's Home is not forced when the TV has a default Home app");
+
+	/* a hold, without any further reports from the adapter, let go before the app's 1 s */
+	int64_t t0, t1;
+	report(a, guide, 20);
+	CHECK(WAIT(key(fd, BTN_MODE), 2000), "holding the button reaches apps");
+	t0 = clock_ms();
+	report(a, none, 20);
+	CHECK(WAIT(!key(fd, BTN_MODE), 4000), "and is released again");
+	t1 = clock_ms();
+	CHECK(t1 - t0 >= 1050, "long enough for apps to see a hold (%d ms)", (int)(t1 - t0));
+	report(a, guide, 20);
+	CHECK(WAIT(key(fd, BTN_MODE), 2000), "held again");
+	ms(2000);
+	CHECK(key(fd, BTN_MODE), "stays down as long as it is held");
+	report(a, none, 20);
+	CHECK(WAIT(!key(fd, BTN_MODE), 500), "then released at once");
+	ms(500);
+	CHECK(home_calls() == 2, "holding does not open Home");
+
+	/* losing the adapter mid-press is not a press */
+	report(a, guide, 20);
+	ms(100);
+	unplug(a);
+	ms(1000);
+	CHECK(home_calls() == 2 && !key(fd, BTN_MODE), "unplugging mid-press does not open Home");
+	a = plug(0, 0x2dc8, 0x3106, "8BitDo Ultimate Wireless Controller", 0, 0x81, 0x02);
+	CHECK(WAIT(a->awake, 6000), "adapter back");
+
+	close(open("/tmp/luna-no-default", O_CREAT | O_WRONLY, 0600));
+	report(a, guide, 20);
+	ms(50);
+	report(a, none, 20);
+	CHECK(WAIT(luna_calls(LG_HOME_CALL) == 1, 3000), "falls back to LG's Home without a default");
+	close(fd);
+	kill(drv, SIGTERM);
+	waitpid(drv, &st, 0);
 
 	printf("E2E %s (%d failures)\n", failures ? "FAILED" : "PASSED", failures);
 	return !!failures;

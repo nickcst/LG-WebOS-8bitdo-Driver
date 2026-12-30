@@ -3,7 +3,7 @@
 Makes 8BitDo controllers work through their 2.4 GHz USB adapter on a **rooted** LG webOS TV.
 Written for a 55QNED85A6C.
 
-> **Status:** version 1.0.0 is confirmed working on a 55QNED85A6C with an 8BitDo adapter that shows up as `2dc8:301c`
+> **Status:** version 1.3.0 is confirmed working on a 55QNED85A6C with an 8BitDo adapter that shows up as `2dc8:301c`
 > while idle. Other adapters, rumble and several players are only tested with emulated adapters in a VM.
 
 It is one small static program: no Python, libraries or kernel modules needed on the TV. Apps see
@@ -47,6 +47,7 @@ Options go after `--`, for example `sh install.sh root@<tv-ip> -- --no-rumble`:
 
 | Option | Effect |
 |---|---|
+| `--home-button` | A short press of the Xbox button opens the TV's Home screen instead of the Xbox app, including one picked in [Home Chooser](https://github.com/webosbrew/home-chooser) on webOS 25. Holding it still reaches apps, for example to open a streaming app's menu; they no longer see short presses. |
 | `--x360` | Appear as an Xbox 360 controller instead; try this if an app does not recognise the pad |
 | `--no-rumble` | Do not offer rumble to apps |
 | `--no-dinput` | Leave adapters in D-input mode alone |
