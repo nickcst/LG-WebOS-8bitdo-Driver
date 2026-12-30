@@ -1,0 +1,3 @@
+# The scripts run on the TV, whose shell rejects CRLF: never convert them on Windows.
+* text=auto eol=lf
+bin/* binary

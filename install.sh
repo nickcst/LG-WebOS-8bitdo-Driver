@@ -13,10 +13,13 @@ OPTS="$*"
 case "$OPTS" in *[!A-Za-z0-9:\ -]*) echo "bad characters in options: $OPTS" >&2; exit 2 ;; esac
 
 if [ -n "$HOST" ]; then
-	# tar over ssh, because the TV's ssh server may lack scp/sftp
+	# tar over ssh, because the TV's ssh server may lack scp/sftp. Carriage returns are
+	# stripped there in case Git for Windows added them to files it already checked out.
 	tar cf - install.sh uninstall.sh 8bitdo-start bin | ssh "$HOST" \
 		"rm -rf /tmp/8bitdo-install && mkdir /tmp/8bitdo-install && cd /tmp/8bitdo-install &&
-		 tar xf - && { sh install.sh -- $OPTS; rc=\$?; cd /; rm -rf /tmp/8bitdo-install; exit \$rc; }"
+		 tar xf - && for f in *.sh 8bitdo-start; do
+			tr -d '\\r' < \$f > /tmp/8bitdo-lf && cat /tmp/8bitdo-lf > \$f; done; rm -f /tmp/8bitdo-lf
+		 { sh install.sh -- $OPTS; rc=\$?; cd /; rm -rf /tmp/8bitdo-install; exit \$rc; }"
 	exit
 fi
 

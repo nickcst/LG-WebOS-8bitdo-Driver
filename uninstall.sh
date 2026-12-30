@@ -2,7 +2,8 @@
 # Remove the driver.   From a computer: sh uninstall.sh root@<tv-ip>   On the TV: sh uninstall.sh
 set -e
 if [ -n "${1:-}" ]; then
-	exec ssh "$1" sh -s < "$0"
+	tr -d '\r' < "$0" | ssh "$1" sh -s
+	exit
 fi
 for d in /var/lib/webosbrew/8bitdo /media/developer/8bitdo /home/root/8bitdo; do
 	[ -f "$d/8bitdo-start" ] || continue
