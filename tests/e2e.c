@@ -491,16 +491,47 @@ int main(int argc, char **argv)
 	fd = open_pad(0);
 	report(a, guide, 20);
 	report(a, guide_a, 20);
-	CHECK(WAIT(key(fd, BTN_A) && home_calls() == 1, 3000) && !key(fd, BTN_MODE),
-	      "Xbox button opens Home once while held and is hidden from apps");
+	CHECK(WAIT(key(fd, BTN_A), 1000) && !key(fd, BTN_MODE) && !home_calls(), "Xbox press is held back");
 	report(a, none, 20);
+	CHECK(WAIT(home_calls() == 1, 3000) && !key(fd, BTN_MODE), "short press opens Home, hidden from apps");
 	report(a, guide, 20);
+	ms(50);
+	report(a, none, 20);
 	CHECK(WAIT(home_calls() == 2, 3000), "second press opens Home again");
 	ms(500);
 	CHECK(!luna_calls(LG_HOME_CALL), "LG's Home is not forced when the TV has a default Home app");
-	close(open("/tmp/luna-no-default", O_CREAT | O_WRONLY, 0600));
-	report(a, none, 20);
+
+	/* a hold, without any further reports from the adapter, let go before the app's 1 s */
+	int64_t t0, t1;
 	report(a, guide, 20);
+	CHECK(WAIT(key(fd, BTN_MODE), 2000), "holding the button reaches apps");
+	t0 = clock_ms();
+	report(a, none, 20);
+	CHECK(WAIT(!key(fd, BTN_MODE), 4000), "and is released again");
+	t1 = clock_ms();
+	CHECK(t1 - t0 >= 1050, "long enough for apps to see a hold (%d ms)", (int)(t1 - t0));
+	report(a, guide, 20);
+	CHECK(WAIT(key(fd, BTN_MODE), 2000), "held again");
+	ms(2000);
+	CHECK(key(fd, BTN_MODE), "stays down as long as it is held");
+	report(a, none, 20);
+	CHECK(WAIT(!key(fd, BTN_MODE), 500), "then released at once");
+	ms(500);
+	CHECK(home_calls() == 2, "holding does not open Home");
+
+	/* losing the adapter mid-press is not a press */
+	report(a, guide, 20);
+	ms(100);
+	unplug(a);
+	ms(1000);
+	CHECK(home_calls() == 2 && !key(fd, BTN_MODE), "unplugging mid-press does not open Home");
+	a = plug(0, 0x2dc8, 0x3106, "8BitDo Ultimate Wireless Controller", 0, 0x81, 0x02);
+	CHECK(WAIT(a->awake, 6000), "adapter back");
+
+	close(open("/tmp/luna-no-default", O_CREAT | O_WRONLY, 0600));
+	report(a, guide, 20);
+	ms(50);
+	report(a, none, 20);
 	CHECK(WAIT(luna_calls(LG_HOME_CALL) == 1, 3000), "falls back to LG's Home without a default");
 	close(fd);
 	kill(drv, SIGTERM);

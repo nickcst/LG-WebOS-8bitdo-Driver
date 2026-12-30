@@ -47,7 +47,7 @@ Options go after `--`, for example `sh install.sh root@<tv-ip> -- --no-rumble`:
 
 | Option | Effect |
 |---|---|
-| `--home-button` | The Xbox button opens the TV's Home screen instead of the Xbox app, including one picked in [Home Chooser](https://github.com/webosbrew/home-chooser) on webOS 25. Apps no longer see the button. |
+| `--home-button` | A short press of the Xbox button opens the TV's Home screen instead of the Xbox app, including one picked in [Home Chooser](https://github.com/webosbrew/home-chooser) on webOS 25. Holding it still reaches apps, for example to open a streaming app's menu; they no longer see short presses. |
 | `--x360` | Appear as an Xbox 360 controller instead; try this if an app does not recognise the pad |
 | `--no-rumble` | Do not offer rumble to apps |
 | `--no-dinput` | Leave adapters in D-input mode alone |

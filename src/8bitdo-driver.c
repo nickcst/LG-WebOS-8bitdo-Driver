@@ -57,6 +57,8 @@
 #define WAKE_FAST_MS 2000   /* repeat the wake-up this often at first ... */
 #define WAKE_SLOW_MS 10000  /* ... then this often, until the first report */
 #define WAKE_QUIET_MS 60000 /* and after this much silence once it has worked */
+#define HOME_HOLD_MS 400     /* --home-button: a longer press goes to apps instead ... */
+#define HOME_MIN_MS 1200    /* ... and lasts at least this long; apps want 1 s for a "hold" */
 #define LOG_MAX (256 * 1024)
 
 /* The kernel's struct input_event always uses two longs for the time. libc headers disagree
@@ -329,7 +331,9 @@ struct pad {
 	int tries, seen, dead;
 	int64_t last_wake, last_report, in_retry;
 	uint8_t motor[2];       /* last strong/weak sent */
-	int home_held;          /* --home-button: Xbox button is down */
+	int home_held;          /* --home-button: Xbox button is down, since home_since */
+	int64_t home_since;
+	int64_t home_sent;      /* when it was passed on to apps, 0 = it is not */
 
 	/* D-input */
 	struct input_absinfo abs[ABS_CNT];
@@ -431,21 +435,35 @@ static void go_home(void)
 	_exit(127);
 }
 
+/* --home-button: decide what a press of the Xbox button means. webOS answers it by opening the
+ * Xbox app, so a short press is hidden and opens Home when released. A hold is passed on,
+ * because streaming apps open their menu with it. */
+static void home_button(struct pad *p, int down)
+{
+	int64_t now = now_ms();
+
+	if (down && !p->home_held)
+		p->home_since = now;
+	if (!down && p->home_held && !p->home_sent) {
+		logmsg("player %d: Xbox button, opening Home", p->player);
+		go_home();
+	}
+	p->home_held = down;
+	if (down && !p->home_sent && now - p->home_since >= HOME_HOLD_MS)
+		p->home_sent = now;
+	if (!down && p->home_sent && now - p->home_sent >= HOME_MIN_MS)
+		p->home_sent = 0;
+	p->state[K_MODE] = p->home_sent != 0;
+}
+
 /* Publish whatever changed since the last call. */
 static void pad_flush(struct pad *p)
 {
 	struct event ev[N_STATE + 1];
 	int i, n = 0;
 
-	if (opt_home) {                 /* webOS answers the Xbox button by opening the Xbox app */
-		if (p->state[K_MODE] && !p->home_held) {
-			logmsg("player %d: Xbox button, opening Home", p->player);
-			go_home();
-		}
-		p->home_held = p->state[K_MODE];
-		p->state[K_MODE] = 0;
-	}
-
+	if (opt_home)
+		home_button(p, p->state[K_MODE]);
 	memset(ev, 0, sizeof ev);
 	for (i = 0; i < N_STATE; i++) {
 		if (p->state[i] == p->sent[i])
@@ -936,6 +954,7 @@ static void detach(struct pad *p)
 		close(p->evdev);
 	p->evdev = -1;
 	memset(p->state, 0, sizeof p->state);
+	p->home_held = p->home_sent = 0;        /* not a press: do not open Home */
 	pad_flush(p);                   /* release everything */
 	p->expires = now_ms() + GRACE_MS;
 }
@@ -1121,6 +1140,11 @@ static int run(void)
 				detach(p), p->dead = 0;
 			if (p->ufd >= 0 && p->expires && now >= p->expires)
 				pad_destroy(p);
+			if (p->home_held || p->home_sent) {
+				p->state[K_MODE] = p->home_held;
+				pad_flush(p);
+				timeout = timeout < 20 ? timeout : 20;
+			}
 			/* usbfs signals finished transfers with POLLOUT, a lost device with POLLHUP */
 			pfd[1 + 2 * i] = (struct pollfd){ .fd = p->usb >= 0 ? p->usb : p->evdev,
 							  .events = p->usb >= 0 ? POLLOUT : POLLIN };
@@ -1278,7 +1302,7 @@ static void usage(void)
 	      "  --id VID:PID      also handle this USB device (hex; repeatable)\n"
 	      "  --all             handle Xbox 360-type pads of every vendor\n"
 	      "  --x360            appear as an Xbox 360 pad instead of an Xbox Series one\n"
-	      "  --home-button     Xbox button opens the TV's Home screen; apps do not see it\n"
+	      "  --home-button     short press of the Xbox button opens the TV's Home screen\n"
 	      "  --no-rumble       do not offer rumble to apps\n"
 	      "  --no-dinput       leave adapters in D-input mode alone\n"
 	      "  --version\n", stderr);
