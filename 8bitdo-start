@@ -1,0 +1,29 @@
+#!/bin/sh
+# Start or stop the installed driver: 8bitdo-start start|stop|restart
+DIR=$(cd "$(dirname "$0")" && pwd)
+PIDFILE=/tmp/8bitdo-driver.pid
+LOG=/tmp/8bitdo-driver.log
+
+running() {
+	pid=$(cat $PIDFILE 2>/dev/null) && [ -n "$pid" ] &&
+		grep -q 8bitdo-driver "/proc/$pid/cmdline" 2>/dev/null
+}
+start() {
+	running && return
+	# options holds plain words, checked by install.sh
+	# shellcheck disable=SC2046
+	"$DIR/8bitdo-driver" run $(cat "$DIR/options" 2>/dev/null) >>$LOG 2>&1 </dev/null &
+	echo $! > $PIDFILE
+}
+stop() {
+	running || return 0
+	kill "$pid"
+	for _ in 1 2 3 4 5; do running || break; sleep 1; done
+	rm -f $PIDFILE
+}
+case "$1" in
+start) start ;;
+stop) stop ;;
+restart) stop; start ;;
+*) echo "usage: $0 start|stop|restart" >&2; exit 2 ;;
+esac

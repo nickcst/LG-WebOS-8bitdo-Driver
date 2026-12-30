@@ -1,0 +1,1270 @@
+/*
+ * 8bitdo-driver - userspace driver for 8BitDo 2.4 GHz adapters on rooted LG webOS TVs.
+ *
+ * Why the TV needs it: in X-input mode the adapter looks like a wired Xbox 360 pad, but it
+ * stays silent until the host sends the Xbox 360 "set LED" packet. LG's kernel either does
+ * not know the adapter's USB ID or has an xpad driver built without LED support, so that
+ * packet is never sent and no input ever arrives.
+ *
+ * What it does:
+ *   X-input adapters  claimed through usbfs, woken up, and their reports translated here.
+ *   D-input adapters  already decoded by the kernel's HID driver, but with a button and axis
+ *                     layout apps do not expect; the event device is grabbed and remapped.
+ * Both are republished through uinput as a standard "Microsoft X-Box 360 pad".
+ *
+ * Everything runs in one poll() loop; no kernel modules, no libraries.
+ */
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/file.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
+#include <sys/utsname.h>
+#include <time.h>
+#include <unistd.h>
+#include <linux/input.h>
+#include <linux/netlink.h>
+#include <linux/uinput.h>
+#include <linux/usbdevice_fs.h>
+
+#ifndef VERSION
+#define VERSION "dev"
+#endif
+
+#define VENDOR_8BITDO 0x2dc8
+#define PAD_NAME "Microsoft X-Box 360 pad"
+
+#define MAX_PADS 4          /* the Xbox 360 protocol has four player LEDs */
+#define MAX_EXTRA_IDS 16
+#define N_IN 4              /* input transfers kept in flight */
+#define MAX_EFFECTS 8
+
+#define SCAN_MS 1000        /* fallback rescan; hotplug events normally come first */
+#define GRACE_MS 15000      /* keep the virtual pad this long after its adapter vanishes */
+#define OUT_TIMEOUT_MS 500
+#define WAKE_FAST_MS 2000   /* repeat the wake-up this often at first ... */
+#define WAKE_SLOW_MS 10000  /* ... then this often, until the first report */
+#define WAKE_QUIET_MS 60000 /* and after this much silence once it has worked */
+#define LOG_MAX (256 * 1024)
+
+/* The kernel's struct input_event always uses two longs for the time. libc headers disagree
+ * with that on 32-bit systems with 64-bit time_t (musl), so it is spelled out here. */
+struct event {
+	unsigned long sec, usec;
+	uint16_t type, code;
+	int32_t value;
+};
+
+static int verbose, opt_rumble = 1, opt_dinput = 1, opt_all;
+static struct { unsigned vid, pid; } extra_ids[MAX_EXTRA_IDS];
+static int n_extra_ids;
+static volatile sig_atomic_t stopping;
+
+/* ------------------------------------------------------------------ helpers */
+
+static int64_t now_ms(void)
+{
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+__attribute__((format(printf, 1, 2))) static void logmsg(const char *fmt, ...)
+{
+	struct stat st;
+	char line[512], ts[32];
+	time_t t = time(NULL);
+	struct tm tm;
+	va_list ap;
+
+	/* Appending to a regular file (the boot hook does): never let it fill the TV's /tmp. */
+	if (!fstat(2, &st) && S_ISREG(st.st_mode) && st.st_size > LOG_MAX && ftruncate(2, 0))
+		return;
+	va_start(ap, fmt);
+	vsnprintf(line, sizeof line, fmt, ap);
+	va_end(ap);
+	strftime(ts, sizeof ts, "%F %T", gmtime_r(&t, &tm));
+	dprintf(2, "%s %s\n", ts, line);
+}
+
+static const char *hex(const uint8_t *d, int n)
+{
+	static char out[3 * 32 + 1];
+	int i;
+
+	out[0] = 0;
+	for (i = 0; i < n && i < 32; i++)
+		sprintf(out + 3 * i, "%02x ", d[i]);
+	return out;
+}
+
+/* Read a sysfs attribute, trimmed. Returns 0 on success. */
+static int sysread(const char *dir, const char *name, char *buf, size_t len)
+{
+	char path[PATH_MAX];
+	int fd, n;
+
+	snprintf(path, sizeof path, "%s/%s", dir, name);
+	buf[0] = 0;
+	if ((fd = open(path, O_RDONLY | O_CLOEXEC)) < 0)
+		return -1;
+	n = read(fd, buf, len - 1);
+	close(fd);
+	if (n < 0)
+		return -1;
+	while (n && (buf[n - 1] == '\n' || buf[n - 1] == ' '))
+		n--;
+	buf[n] = 0;
+	return 0;
+}
+
+static long sysnum(const char *dir, const char *name, int base)
+{
+	char b[32];
+
+	if (sysread(dir, name, b, sizeof b) || !b[0])
+		return -1;
+	return strtol(b, NULL, base);
+}
+
+/* Open a device node, creating a private one from its device number if /dev lacks it. */
+static int open_node(const char *path, dev_t dev, const char *tag, int flags)
+{
+	char tmp[96];
+	int fd = open(path, flags | O_CLOEXEC);
+
+	if (fd >= 0 || errno != ENOENT || !dev)
+		return fd;
+	snprintf(tmp, sizeof tmp, "/dev/.8bitdo-%s-%d", tag, (int)getpid());
+	unlink(tmp);
+	if (mknod(tmp, S_IFCHR | 0600, dev))
+		return -1;
+	fd = open(tmp, flags | O_CLOEXEC);
+	unlink(tmp);
+	return fd;
+}
+
+static dev_t sysdev(const char *dir)
+{
+	unsigned ma, mi;
+	char b[32];
+
+	if (sysread(dir, "dev", b, sizeof b) || sscanf(b, "%u:%u", &ma, &mi) != 2)
+		return 0;
+	return makedev(ma, mi);
+}
+
+static int open_uinput(int flags)
+{
+	int fd = open("/dev/uinput", flags | O_CLOEXEC);
+
+	if (fd < 0 && errno == ENOENT)
+		fd = open("/dev/input/uinput", flags | O_CLOEXEC);
+	if (fd < 0 && errno == ENOENT)
+		fd = open_node("/dev/uinput", sysdev("/sys/class/misc/uinput"), "uinput", flags);
+	return fd;
+}
+
+/* ------------------------------------------------------------- finding adapters */
+
+struct usbdev {
+	char path[PATH_MAX];    /* sysfs directory */
+	char port[32];          /* its name there, e.g. "1-1.2"; stable per USB socket */
+	char product[96], maker[96];
+	unsigned vid, pid;
+	int bus, dev;
+	/* X-input interface; ifnum is -1 when there is none */
+	int ifnum;
+	uint8_t ep_in, ep_out;
+	int hid;                /* has an HID interface */
+};
+
+/* Take endpoints from the descriptors: they differ between 8BitDo models. */
+static void parse_descriptors(struct usbdev *u)
+{
+	uint8_t d[4096];
+	char path[PATH_MAX + 16];
+	int fd, n, i, cur = -1;
+
+	u->ifnum = -1;
+	u->ep_in = u->ep_out = 0;
+	snprintf(path, sizeof path, "%s/descriptors", u->path);
+	if ((fd = open(path, O_RDONLY | O_CLOEXEC)) < 0)
+		return;
+	n = read(fd, d, sizeof d);
+	close(fd);
+	for (i = 0; i + 1 < n && d[i] >= 2 && i + d[i] <= n; i += d[i]) {
+		if (d[i + 1] == 2 && i > 18)
+			break;                  /* second configuration */
+		if (d[i + 1] == 4 && d[i] >= 9) {
+			cur = -1;
+			if (d[i + 5] == 0x03)
+				u->hid = 1;
+			if (u->ifnum < 0 && d[i + 3] == 0 &&
+			    d[i + 5] == 0xff && d[i + 6] == 0x5d && d[i + 7] == 0x01)
+				cur = u->ifnum = d[i + 2];
+		} else if (d[i + 1] == 5 && d[i] >= 7 && cur >= 0 && (d[i + 3] & 3) == 3) {
+			if ((d[i + 2] & 0x80) && !u->ep_in)
+				u->ep_in = d[i + 2];
+			else if (!(d[i + 2] & 0x80) && !u->ep_out)
+				u->ep_out = d[i + 2];
+		}
+	}
+	if (!u->ep_in || !u->ep_out)
+		u->ifnum = -1;
+}
+
+static int read_usbdev(const char *path, struct usbdev *u)
+{
+	long vid = sysnum(path, "idVendor", 16), pid = sysnum(path, "idProduct", 16);
+
+	memset(u, 0, sizeof *u);
+	if (vid < 0 || pid < 0)
+		return -1;
+	snprintf(u->path, sizeof u->path, "%s", path);
+	snprintf(u->port, sizeof u->port, "%.31s", strrchr(path, '/') + 1);
+	u->vid = vid;
+	u->pid = pid;
+	u->bus = sysnum(path, "busnum", 10);
+	u->dev = sysnum(path, "devnum", 10);
+	sysread(path, "product", u->product, sizeof u->product);
+	sysread(path, "manufacturer", u->maker, sizeof u->maker);
+	parse_descriptors(u);
+	return 0;
+}
+
+static int is_ours(const struct usbdev *u)
+{
+	int i;
+
+	if (u->vid == VENDOR_8BITDO || strcasestr(u->product, "8bitdo") ||
+	    strcasestr(u->maker, "8bitdo"))
+		return 1;
+	for (i = 0; i < n_extra_ids; i++)
+		if (extra_ids[i].vid == u->vid && extra_ids[i].pid == u->pid)
+			return 1;
+	return opt_all && u->ifnum >= 0;
+}
+
+static int is_idle(const struct usbdev *u)
+{
+	return strcasestr(u->product, "idle") != NULL;
+}
+
+/* ------------------------------------------------------------------ virtual pads */
+
+/* What the pad publishes, in the order used by struct pad.state. */
+static const uint16_t KEYS[] = {
+	BTN_A, BTN_B, BTN_X, BTN_Y, BTN_TL, BTN_TR, BTN_SELECT, BTN_START,
+	BTN_MODE, BTN_THUMBL, BTN_THUMBR,
+};
+static const struct { uint16_t code; int min, max, fuzz, flat; } AXES[] = {
+	{ ABS_X, -32768, 32767, 16, 128 }, { ABS_Y, -32768, 32767, 16, 128 },
+	{ ABS_RX, -32768, 32767, 16, 128 }, { ABS_RY, -32768, 32767, 16, 128 },
+	{ ABS_Z, 0, 255, 0, 0 }, { ABS_RZ, 0, 255, 0, 0 },
+	{ ABS_HAT0X, -1, 1, 0, 0 }, { ABS_HAT0Y, -1, 1, 0, 0 },
+};
+#define N_KEYS ((int)(sizeof KEYS / sizeof *KEYS))
+#define N_AXES ((int)(sizeof AXES / sizeof *AXES))
+enum { K_A, K_B, K_X, K_Y, K_TL, K_TR, K_SELECT, K_START, K_MODE, K_THUMBL, K_THUMBR,
+       A_X, A_Y, A_RX, A_RY, A_Z, A_RZ, A_HX, A_HY, N_STATE };
+_Static_assert(sizeof KEYS / sizeof *KEYS == A_X, "KEYS order");
+_Static_assert(sizeof AXES / sizeof *AXES == N_STATE - A_X, "AXES order");
+
+struct effect {
+	int used;
+	uint8_t strong, weak;
+	unsigned length;        /* ms, 0 = until stopped */
+	int64_t ends;           /* 0 = not playing, -1 = until stopped */
+};
+
+enum { XF_IN, XF_OUT };
+struct xfer {
+	struct usbdevfs_urb urb;
+	uint8_t buf[64];
+	int kind, busy, cancelled;
+	int64_t started;
+};
+
+struct pad {
+	int player;
+	int ufd;                /* uinput, -1 if this slot is empty */
+	char port[32];
+	int state[N_STATE], sent[N_STATE];
+	int64_t expires;        /* when to remove an orphaned pad; 0 while attached */
+	struct effect fx[MAX_EFFECTS];
+	int rumble_ok;
+
+	/* source: at most one of these is open */
+	int usb;                /* usbfs fd */
+	int evdev;              /* grabbed event device */
+
+	/* X-input */
+	int bus, dev, ifnum;
+	uint8_t ep_in, ep_out;
+	struct xfer in[N_IN], out;
+	int step;               /* next wake-up step, or -1 when done */
+	int tries, seen, dead;
+	int64_t last_wake, last_report, in_retry;
+	uint8_t motor[2];       /* last strong/weak sent */
+
+	/* D-input */
+	struct input_absinfo abs[ABS_CNT];
+	uint8_t has_abs[ABS_CNT];
+	uint8_t held[KEY_CNT / 8 + 1];
+	int dropped;            /* reload the full state at the next report */
+};
+
+static struct pad pads[MAX_PADS];
+
+static int uinput_try(struct pad *p, int rumble)
+{
+	struct uinput_setup s = { .id = { BUS_USB, 0x045e, 0x028e, 0x0114 } };
+	int fd = open_uinput(O_RDWR | O_NONBLOCK), i, bad;
+
+	if (fd < 0)
+		return -1;
+	bad = ioctl(fd, UI_SET_EVBIT, EV_KEY) | ioctl(fd, UI_SET_EVBIT, EV_ABS);
+	for (i = 0; i < N_KEYS; i++)
+		bad |= ioctl(fd, UI_SET_KEYBIT, KEYS[i]);
+	for (i = 0; i < N_AXES; i++) {
+		struct uinput_abs_setup a = { .code = AXES[i].code, .absinfo = {
+			.minimum = AXES[i].min, .maximum = AXES[i].max,
+			.fuzz = AXES[i].fuzz, .flat = AXES[i].flat } };
+		bad |= ioctl(fd, UI_SET_ABSBIT, AXES[i].code);
+		bad |= ioctl(fd, UI_ABS_SETUP, &a);
+	}
+	if (rumble) {
+		bad |= ioctl(fd, UI_SET_EVBIT, EV_FF) | ioctl(fd, UI_SET_FFBIT, FF_RUMBLE);
+		s.ff_effects_max = MAX_EFFECTS;
+	}
+	strcpy(s.name, PAD_NAME);
+	bad |= ioctl(fd, UI_SET_PHYS, "8bitdo-driver/input0");
+	bad |= ioctl(fd, UI_DEV_SETUP, &s);
+	if (bad || ioctl(fd, UI_DEV_CREATE)) {
+		int e = errno;
+		close(fd);
+		errno = e;
+		return -1;
+	}
+	p->ufd = fd;
+	p->rumble_ok = rumble;
+	return 0;
+}
+
+static int pad_create(struct pad *p, const char *port, int rumble)
+{
+	static int complained;
+
+	if (uinput_try(p, rumble) && (!rumble || uinput_try(p, 0))) {
+		if (!complained++)
+			logmsg("cannot create a virtual pad: /dev/uinput: %s", strerror(errno));
+		return -1;
+	}
+	complained = 0;
+	memset(p->state, 0, sizeof p->state);
+	memset(p->sent, 0, sizeof p->sent);
+	memset(p->fx, 0, sizeof p->fx);
+	snprintf(p->port, sizeof p->port, "%s", port);
+	logmsg("player %d: virtual pad created%s", p->player, p->rumble_ok ? " (with rumble)" : "");
+	return 0;
+}
+
+static void pad_destroy(struct pad *p)
+{
+	if (p->ufd < 0)
+		return;
+	ioctl(p->ufd, UI_DEV_DESTROY);
+	close(p->ufd);
+	p->ufd = -1;
+	p->port[0] = 0;
+	p->expires = 0;
+	logmsg("player %d: virtual pad removed", p->player);
+}
+
+/* Publish whatever changed since the last call. */
+static void pad_flush(struct pad *p)
+{
+	struct event ev[N_STATE + 1];
+	int i, n = 0;
+
+	memset(ev, 0, sizeof ev);
+	for (i = 0; i < N_STATE; i++) {
+		if (p->state[i] == p->sent[i])
+			continue;
+		ev[n].type = i < A_X ? EV_KEY : EV_ABS;
+		ev[n].code = i < A_X ? KEYS[i] : AXES[i - A_X].code;
+		ev[n++].value = p->state[i];
+	}
+	if (!n)
+		return;
+	n++;                            /* the zeroed event is EV_SYN/SYN_REPORT */
+	if (write(p->ufd, ev, n * sizeof *ev) == (ssize_t)(n * sizeof *ev))
+		memcpy(p->sent, p->state, sizeof p->sent);
+	else
+		logmsg("player %d: uinput write: %s", p->player, strerror(errno));
+}
+
+/* ------------------------------------------------------------------ X-input */
+
+static int submit(struct pad *p, struct xfer *x, int type, int ep, int len)
+{
+	memset(&x->urb, 0, sizeof x->urb);
+	x->urb.type = type;
+	x->urb.endpoint = ep;
+	x->urb.buffer = x->buf;
+	x->urb.buffer_length = len;
+	x->urb.usercontext = x;
+	if (ioctl(p->usb, USBDEVFS_SUBMITURB, &x->urb)) {
+		if (errno == ENODEV || errno == ESHUTDOWN)
+			p->dead = 1;
+		else
+			logmsg("player %d: USB submit on endpoint %02x: %s", p->player, ep, strerror(errno));
+		return -1;
+	}
+	x->busy = 1;
+	x->cancelled = 0;
+	x->started = now_ms();
+	return 0;
+}
+
+static int submit_out(struct pad *p, const uint8_t *data, int len)
+{
+	memcpy(p->out.buf, data, len);
+	return submit(p, &p->out, USBDEVFS_URB_TYPE_INTERRUPT, p->ep_out, len);
+}
+
+/* Wake-up: what a real Xbox 360 host sends. The LED packet is the one that matters; the
+ * capability requests come first because some pads want to see them, and failures of any
+ * step are ignored. Steps run one after another without blocking the loop. */
+static void wake_step(struct pad *p)
+{
+	while (p->step >= 0 && !p->out.busy && !p->dead) {
+		int step = p->step++;
+
+		if (step < 2) {         /* vendor request 1 to the interface, then the device ID */
+			uint8_t len = step ? 4 : 20;
+			uint8_t setup[8] = { 0xc1, 1, 0, step ? 0 : 1, p->ifnum, 0, len, 0 };
+			memcpy(p->out.buf, setup, 8);
+			submit(p, &p->out, USBDEVFS_URB_TYPE_CONTROL, 0, 8 + len);
+		} else if (step == 2) {
+			uint8_t led[3] = { 1, 3, 1 + p->player };
+			submit_out(p, led, 3);
+		} else {
+			p->step = -1;
+		}
+	}
+}
+
+static void wake(struct pad *p)
+{
+	p->last_wake = now_ms();
+	p->tries++;
+	p->step = 0;
+	wake_step(p);
+}
+
+static void xinput_report(struct pad *p, const uint8_t *d, int n)
+{
+	int *s = p->state, i;
+	static const struct { uint8_t byte, bit, key; } map[] = {
+		{ 2, 4, K_START }, { 2, 5, K_SELECT }, { 2, 6, K_THUMBL }, { 2, 7, K_THUMBR },
+		{ 3, 0, K_TL }, { 3, 1, K_TR }, { 3, 2, K_MODE },
+		{ 3, 4, K_A }, { 3, 5, K_B }, { 3, 6, K_X }, { 3, 7, K_Y },
+	};
+
+	if (verbose)
+		logmsg("player %d: report %s", p->player, hex(d, n));
+	if (n < 14 || d[0] != 0x00)
+		return;                 /* LED/rumble status messages */
+	if (!p->seen) {
+		p->seen = 1;
+		logmsg("player %d: controller is sending input", p->player);
+	}
+	p->last_report = now_ms();
+	for (i = 0; i < (int)(sizeof map / sizeof *map); i++)
+		s[map[i].key] = d[map[i].byte] >> map[i].bit & 1;
+	s[A_HX] = (d[2] >> 3 & 1) - (d[2] >> 2 & 1);
+	s[A_HY] = (d[2] >> 1 & 1) - (d[2] & 1);
+	s[A_Z] = d[4];
+	s[A_RZ] = d[5];
+#define LE16(o) ((int16_t)(d[o] | d[(o) + 1] << 8))
+	s[A_X] = LE16(6);
+	s[A_Y] = ~LE16(8);              /* Xbox: up is positive; Linux: down is */
+	s[A_RX] = LE16(10);
+	s[A_RY] = ~LE16(12);
+#undef LE16
+	pad_flush(p);
+}
+
+static void submit_in(struct pad *p, struct xfer *x)
+{
+	submit(p, x, USBDEVFS_URB_TYPE_INTERRUPT, p->ep_in, 32);
+}
+
+static void xinput_reap(struct pad *p)
+{
+	struct usbdevfs_urb *u;
+
+	while (!ioctl(p->usb, USBDEVFS_REAPURBNDELAY, &u)) {
+		struct xfer *x = u->usercontext;
+
+		x->busy = 0;
+		if (u->status == -ENODEV || u->status == -ESHUTDOWN) {
+			p->dead = 1;
+			return;
+		}
+		if (x->kind == XF_OUT) {
+			if (u->status && verbose)
+				logmsg("player %d: output step failed: %s", p->player, strerror(-u->status));
+			continue;
+		}
+		if (u->status == 0) {
+			xinput_report(p, x->buf, u->actual_length);
+			submit_in(p, x);
+		} else {
+			/* Halted or a bus error (also seen just before an unplug): back off. */
+			if (u->status == -EPIPE) {
+				unsigned ep = p->ep_in;
+				ioctl(p->usb, USBDEVFS_CLEAR_HALT, &ep);
+			}
+			p->in_retry = now_ms() + 200;
+		}
+	}
+	if (errno == ENODEV)
+		p->dead = 1;
+}
+
+static void xinput_motors(struct pad *p, int64_t now)
+{
+	uint8_t want[2] = { 0, 0 };
+	int i;
+
+	for (i = 0; i < MAX_EFFECTS; i++) {
+		struct effect *f = &p->fx[i];
+		if (f->ends > 0 && now >= f->ends)
+			f->ends = 0;
+		if (!f->ends)
+			continue;
+		if (f->strong > want[0])
+			want[0] = f->strong;
+		if (f->weak > want[1])
+			want[1] = f->weak;
+	}
+	if (p->out.busy || p->step >= 0 || p->dead || !memcmp(want, p->motor, 2))
+		return;
+	uint8_t pkt[8] = { 0, 8, 0, want[0], want[1], 0, 0, 0 };
+	if (!submit_out(p, pkt, sizeof pkt))
+		memcpy(p->motor, want, 2);
+}
+
+static void xinput_timers(struct pad *p, int64_t now)
+{
+	int64_t wait, since;
+	int i;
+
+	if (p->out.busy && !p->out.cancelled && now - p->out.started > OUT_TIMEOUT_MS) {
+		ioctl(p->usb, USBDEVFS_DISCARDURB, &p->out.urb);
+		p->out.cancelled = 1;   /* it still has to be reaped */
+	}
+	if (p->in_retry && now >= p->in_retry) {
+		p->in_retry = 0;
+		for (i = 0; i < N_IN; i++)
+			if (!p->in[i].busy)
+				submit_in(p, &p->in[i]);
+	}
+	since = p->last_report > p->last_wake ? p->last_report : p->last_wake;
+	wait = p->seen ? WAKE_QUIET_MS : p->tries < 5 ? WAKE_FAST_MS : WAKE_SLOW_MS;
+	if (p->step < 0 && !p->out.busy && now - since >= wait) {
+		if (!p->seen && p->tries == 5)
+			logmsg("player %d: no input yet - is the controller on and paired? still trying",
+			       p->player);
+		wake(p);
+	}
+	wake_step(p);
+	xinput_motors(p, now);
+}
+
+static int driver_ioctl(int fd, int ifnum, int code)
+{
+	struct usbdevfs_ioctl c = { .ifno = ifnum, .ioctl_code = code };
+	return ioctl(fd, USBDEVFS_IOCTL, &c);
+}
+
+static int xinput_attach(struct pad *p, const struct usbdev *u)
+{
+	unsigned ifnum = u->ifnum;
+	char node[64];
+	int i;
+
+	snprintf(node, sizeof node, "/dev/bus/usb/%03d/%03d", u->bus, u->dev);
+	p->usb = open_node(node, sysdev(u->path), "usb", O_RDWR);
+	if (p->usb < 0) {
+		logmsg("%s: cannot open %s: %s", u->port, node, strerror(errno));
+		return -1;
+	}
+	if (driver_ioctl(p->usb, ifnum, USBDEVFS_DISCONNECT) && errno != ENODATA)
+		logmsg("%s: detaching the kernel driver: %s", u->port, strerror(errno));
+	if (ioctl(p->usb, USBDEVFS_CLAIMINTERFACE, &ifnum)) {
+		logmsg("%s: cannot claim interface %u: %s (another bridge running?)", u->port, ifnum,
+		       strerror(errno));
+		driver_ioctl(p->usb, ifnum, USBDEVFS_CONNECT);
+		close(p->usb);
+		p->usb = -1;
+		return -1;
+	}
+	p->bus = u->bus;
+	p->dev = u->dev;
+	p->ifnum = u->ifnum;
+	p->ep_in = u->ep_in;
+	p->ep_out = u->ep_out;
+	p->dead = p->seen = p->tries = 0;
+	p->last_report = p->in_retry = 0;
+	p->motor[0] = p->motor[1] = 0;
+	memset(p->in, 0, sizeof p->in);
+	memset(&p->out, 0, sizeof p->out);
+	p->out.kind = XF_OUT;
+	for (i = 0; i < N_IN; i++)
+		submit_in(p, &p->in[i]);
+	wake(p);
+	return 0;
+}
+
+static void xinput_detach(struct pad *p)
+{
+	unsigned ifnum = p->ifnum;
+
+	if (!p->dead && (p->motor[0] || p->motor[1])) {
+		struct usbdevfs_bulktransfer b = { .ep = p->ep_out, .len = 8, .timeout = 200,
+			.data = (uint8_t[8]){ 0, 8, 0, 0, 0, 0, 0, 0 } };
+		ioctl(p->usb, USBDEVFS_BULK, &b);
+	}
+	ioctl(p->usb, USBDEVFS_RELEASEINTERFACE, &ifnum);       /* also cancels transfers */
+	driver_ioctl(p->usb, ifnum, USBDEVFS_CONNECT);          /* give it back to xpad */
+	close(p->usb);
+	p->usb = -1;
+}
+
+/* ------------------------------------------------------------------ D-input */
+
+#define BIT(a, n) ((a)[(n) / 8] >> ((n) % 8) & 1)
+
+static int scale(const struct pad *p, int code, int lo, int hi)
+{
+	const struct input_absinfo *a = &p->abs[code];
+	int64_t v = a->value, span = (int64_t)a->maximum - a->minimum;
+
+	if (span <= 0)
+		return 0;
+	v = v < a->minimum ? a->minimum : v > a->maximum ? a->maximum : v;
+	return lo + ((v - a->minimum) * (hi - lo) + span / 2) / span;
+}
+
+/* A stick axis, making sure the rest position of an 8-bit axis (128) becomes exactly 0. */
+static int stick(const struct pad *p, int code)
+{
+	const struct input_absinfo *a = &p->abs[code];
+
+	if (!p->has_abs[code] || a->value == (int)(((int64_t)a->minimum + a->maximum + 1) / 2))
+		return 0;
+	return scale(p, code, -32768, 32767);
+}
+
+/* 8BitDo's D-input layout: right stick on Z/RZ, triggers on BRAKE/GAS (SDL's controller
+ * database lists the same for every model). Buttons already use the expected codes, except
+ * that some models put Home on BTN_C. */
+static void dinput_publish(struct pad *p)
+{
+	int rxy = p->has_abs[ABS_RX] && p->has_abs[ABS_RY], i;
+	int lt = rxy ? ABS_Z : ABS_BRAKE, rt = rxy ? ABS_RZ : ABS_GAS;
+	int *s = p->state;
+
+	for (i = 0; i < N_KEYS; i++)
+		s[i] = BIT(p->held, KEYS[i]);
+	s[K_MODE] |= BIT(p->held, BTN_C);
+	s[A_X] = stick(p, ABS_X);
+	s[A_Y] = stick(p, ABS_Y);
+	s[A_RX] = stick(p, rxy ? ABS_RX : ABS_Z);
+	s[A_RY] = stick(p, rxy ? ABS_RY : ABS_RZ);
+	s[A_Z] = p->has_abs[lt] ? scale(p, lt, 0, 255) : BIT(p->held, BTN_TL2) * 255;
+	s[A_RZ] = p->has_abs[rt] ? scale(p, rt, 0, 255) : BIT(p->held, BTN_TR2) * 255;
+	s[A_HX] = p->has_abs[ABS_HAT0X] ? p->abs[ABS_HAT0X].value
+		: BIT(p->held, BTN_DPAD_RIGHT) - BIT(p->held, BTN_DPAD_LEFT);
+	s[A_HY] = p->has_abs[ABS_HAT0Y] ? p->abs[ABS_HAT0Y].value
+		: BIT(p->held, BTN_DPAD_DOWN) - BIT(p->held, BTN_DPAD_UP);
+	pad_flush(p);
+}
+
+/* Load the device's complete current state. */
+static void dinput_sync(struct pad *p)
+{
+	int i;
+
+	memset(p->held, 0, sizeof p->held);
+	ioctl(p->evdev, EVIOCGKEY(sizeof p->held), p->held);
+	for (i = 0; i < ABS_CNT; i++)
+		if (p->has_abs[i])
+			ioctl(p->evdev, EVIOCGABS(i), &p->abs[i]);
+	dinput_publish(p);
+}
+
+static void dinput_read(struct pad *p)
+{
+	struct event ev[32];
+	int n, i;
+
+	while ((n = read(p->evdev, ev, sizeof ev)) > 0) {
+		for (i = 0; i < n / (int)sizeof *ev; i++) {
+			struct event *e = &ev[i];
+
+			if (verbose && e->type != EV_SYN)
+				logmsg("player %d: event type %d code %#x value %d", p->player,
+				       e->type, e->code, e->value);
+			if (e->type == EV_SYN && e->code == SYN_DROPPED) {
+				p->dropped = 1;
+			} else if (e->type == EV_SYN && e->code == SYN_REPORT) {
+				if (p->dropped)
+					dinput_sync(p);
+				else
+					dinput_publish(p);
+				p->dropped = 0;
+			} else if (e->type == EV_KEY && e->code < KEY_CNT) {
+				uint8_t m = 1 << (e->code % 8);
+				if (e->value)
+					p->held[e->code / 8] |= m;
+				else
+					p->held[e->code / 8] &= ~m;
+			} else if (e->type == EV_ABS && e->code < ABS_CNT) {
+				p->abs[e->code].value = e->value;
+			}
+		}
+	}
+	if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR))
+		p->dead = 1;
+}
+
+/* Is this event device a gamepad? Opens it; returns the fd or -1. */
+static int open_gamepad(const char *evname)
+{
+	uint8_t keys[KEY_CNT / 8 + 1] = { 0 }, abs[ABS_CNT / 8 + 1] = { 0 };
+	char node[64], sys[96];
+	int fd;
+
+	snprintf(node, sizeof node, "/dev/input/%.31s", evname);
+	snprintf(sys, sizeof sys, "/sys/class/input/%.31s", evname);
+	if ((fd = open_node(node, sysdev(sys), "event", O_RDWR | O_NONBLOCK)) < 0)
+		return -1;
+	ioctl(fd, EVIOCGBIT(EV_KEY, sizeof keys), keys);
+	ioctl(fd, EVIOCGBIT(EV_ABS, sizeof abs), abs);
+	if (BIT(keys, BTN_GAMEPAD) && BIT(abs, ABS_X) && BIT(abs, ABS_Y))
+		return fd;
+	close(fd);
+	return -1;
+}
+
+static int dinput_attach(struct pad *p, int fd, const char *evname)
+{
+	uint8_t abs[ABS_CNT / 8 + 1] = { 0 };
+	int i;
+
+	if (ioctl(fd, EVIOCGRAB, 1)) {
+		static int complained;
+		if (!complained++)
+			logmsg("%s: cannot grab: %s", evname, strerror(errno));
+		return -1;
+	}
+	ioctl(fd, EVIOCGBIT(EV_ABS, sizeof abs), abs);
+	for (i = 0; i < ABS_CNT; i++)
+		p->has_abs[i] = BIT(abs, i);
+	p->evdev = fd;
+	p->dead = 0;
+	memset(p->held, 0, sizeof p->held);
+	/* Until the adapter's first report the kernel says 0 for every axis, which for a stick
+	 * means pushed to the corner. Start neutral and load the real state with that report. */
+	for (i = 0; i < ABS_CNT; i++) {
+		if (!p->has_abs[i])
+			continue;
+		ioctl(fd, EVIOCGABS(i), &p->abs[i]);
+		p->abs[i].value = i == ABS_X || i == ABS_Y || i == ABS_Z || i == ABS_RX ||
+				  i == ABS_RY || i == ABS_RZ
+			? (int)(((int64_t)p->abs[i].minimum + p->abs[i].maximum + 1) / 2) : 0;
+	}
+	if (p->has_abs[ABS_RX] && p->has_abs[ABS_RY]) {         /* Z and RZ are triggers then */
+		p->abs[ABS_Z].value = p->abs[ABS_Z].minimum;
+		p->abs[ABS_RZ].value = p->abs[ABS_RZ].minimum;
+	}
+	p->dropped = 1;
+	dinput_publish(p);
+	return 0;
+}
+
+/* ------------------------------------------------------------------ rumble requests */
+
+static void pad_requests(struct pad *p)
+{
+	struct event ev;
+
+	while (read(p->ufd, &ev, sizeof ev) == sizeof ev) {
+		if (ev.type == EV_UINPUT && ev.code == UI_FF_UPLOAD) {
+			struct uinput_ff_upload up = { .request_id = ev.value };
+			if (ioctl(p->ufd, UI_BEGIN_FF_UPLOAD, &up))
+				continue;
+			up.retval = -EINVAL;
+			if (up.effect.type == FF_RUMBLE && up.effect.id >= 0 && up.effect.id < MAX_EFFECTS) {
+				struct effect *f = &p->fx[up.effect.id];
+				f->strong = up.effect.u.rumble.strong_magnitude >> 8;
+				f->weak = up.effect.u.rumble.weak_magnitude >> 8;
+				f->length = up.effect.replay.length;
+				f->used = 1;
+				up.retval = 0;
+			}
+			ioctl(p->ufd, UI_END_FF_UPLOAD, &up);
+		} else if (ev.type == EV_UINPUT && ev.code == UI_FF_ERASE) {
+			struct uinput_ff_erase er = { .request_id = ev.value };
+			if (ioctl(p->ufd, UI_BEGIN_FF_ERASE, &er))
+				continue;
+			if (er.effect_id < MAX_EFFECTS)
+				memset(&p->fx[er.effect_id], 0, sizeof *p->fx);
+			er.retval = 0;
+			ioctl(p->ufd, UI_END_FF_ERASE, &er);
+		} else if (ev.type == EV_FF && ev.code < MAX_EFFECTS && p->fx[ev.code].used) {
+			struct effect *f = &p->fx[ev.code];
+			if (ev.value <= 0)
+				f->ends = 0;
+			else
+				f->ends = f->length ? now_ms() + (int64_t)f->length * ev.value : -1;
+		}
+	}
+}
+
+/* ------------------------------------------------------------------ hotplug */
+
+static struct pad *slot_for(const char *port)
+{
+	struct pad *p, *spare = NULL;
+
+	for (p = pads; p < pads + MAX_PADS; p++)
+		if (p->ufd >= 0 && p->expires && !strcmp(p->port, port))
+			return p;       /* the adapter came back: same pad, same player */
+	for (p = pads; p < pads + MAX_PADS; p++)
+		if (p->ufd < 0)
+			return p;
+	for (p = pads; p < pads + MAX_PADS; p++)
+		if (p->expires && (!spare || p->expires < spare->expires))
+			spare = p;
+	if (spare)
+		pad_destroy(spare);
+	return spare;
+}
+
+static int port_active(const char *port)
+{
+	struct pad *p;
+
+	for (p = pads; p < pads + MAX_PADS; p++)
+		if ((p->usb >= 0 || p->evdev >= 0) && !strcmp(p->port, port))
+			return 1;
+	return 0;
+}
+
+static void detach(struct pad *p)
+{
+	if (p->usb < 0 && p->evdev < 0)
+		return;
+	logmsg("player %d: adapter disconnected", p->player);
+	if (p->usb >= 0)
+		xinput_detach(p);
+	if (p->evdev >= 0)
+		close(p->evdev);
+	p->evdev = -1;
+	memset(p->state, 0, sizeof p->state);
+	pad_flush(p);                   /* release everything */
+	p->expires = now_ms() + GRACE_MS;
+}
+
+/* Attach u to a slot, through usbfs or, if evfd >= 0, through its event device. */
+static void attach(const struct usbdev *u, int evfd, const char *evname)
+{
+	struct pad *p = slot_for(u->port);
+	int fresh, err;
+
+	if (!p) {
+		if (evfd >= 0)
+			close(evfd);
+		return;
+	}
+	/* The pad has to exist before the kernel's own one goes away, so that apps which look
+	 * at gamepads only while one is present never see an empty list. Every pad offers rumble
+	 * except those created for a D-input adapter, which has no known rumble command. */
+	fresh = p->ufd < 0;
+	if (fresh && pad_create(p, u->port, opt_rumble && evfd < 0)) {
+		if (evfd >= 0)
+			close(evfd);
+		return;
+	}
+	err = evfd >= 0 ? dinput_attach(p, evfd, evname) : xinput_attach(p, u);
+	if (err) {
+		if (evfd >= 0)
+			close(evfd);
+		if (fresh)
+			pad_destroy(p);
+		return;
+	}
+	p->expires = 0;
+	logmsg("player %d: %04x:%04x \"%s\" on USB %s, %s", p->player, u->vid, u->pid, u->product,
+	       u->port, evfd >= 0 ? "D-input mode" : "X-input mode");
+}
+
+/* Find the USB device an event device belongs to, if it is driven by HID. */
+static int event_usbdev(const char *evname, struct usbdev *u)
+{
+	char link[96], path[PATH_MAX], *slash;
+	int hid = 0;
+	long cls;
+
+	snprintf(link, sizeof link, "/sys/class/input/%.31s", evname);
+	if (!realpath(link, path))
+		return -1;
+	while ((slash = strrchr(path, '/')) && slash > path + 4) {
+		*slash = 0;
+		if ((cls = sysnum(path, "bInterfaceClass", 16)) >= 0)
+			hid = cls == 3;
+		else if (sysnum(path, "idVendor", 16) >= 0)
+			return hid ? read_usbdev(path, u) : -1;
+	}
+	return -1;
+}
+
+static int is_usb_dir(const struct dirent *e)
+{
+	return e->d_name[0] != '.' && !strchr(e->d_name, ':') && strncmp(e->d_name, "usb", 3);
+}
+
+static int is_event(const struct dirent *e)
+{
+	return !strncmp(e->d_name, "event", 5);
+}
+
+/* Failed attachments are retried, but not on every scan, to keep the log readable. */
+static int64_t retry_after(const struct usbdev *u, int set)
+{
+	static struct { int bus, dev; int64_t until; } tab[8];
+	static int next;
+	int i;
+
+	for (i = 0; i < 8; i++)
+		if (tab[i].bus == u->bus && tab[i].dev == u->dev)
+			break;
+	if (set) {
+		if (i == 8)
+			i = next++ % 8;
+		tab[i].bus = u->bus;
+		tab[i].dev = u->dev;
+		tab[i].until = now_ms() + 10000;
+	}
+	return i < 8 ? tab[i].until : 0;
+}
+
+static void scan(void)
+{
+	struct dirent **ents;
+	struct usbdev u;
+	char path[PATH_MAX];
+	int n, i, fd;
+
+	n = scandir("/sys/bus/usb/devices", &ents, is_usb_dir, versionsort);
+	for (i = 0; i < n; free(ents[i++])) {
+		snprintf(path, sizeof path, "/sys/bus/usb/devices/%s", ents[i]->d_name);
+		if (read_usbdev(path, &u) || u.ifnum < 0 || !is_ours(&u) || is_idle(&u) ||
+		    port_active(u.port) || retry_after(&u, 0) > now_ms())
+			continue;
+		attach(&u, -1, NULL);
+		if (!port_active(u.port))
+			retry_after(&u, 1);
+	}
+	if (n >= 0)
+		free(ents);
+	if (!opt_dinput)
+		return;
+	n = scandir("/sys/class/input", &ents, is_event, versionsort);
+	for (i = 0; i < n; free(ents[i++])) {
+		if (event_usbdev(ents[i]->d_name, &u) || u.ifnum >= 0 || !is_ours(&u) || is_idle(&u) ||
+		    port_active(u.port) || retry_after(&u, 0) > now_ms())
+			continue;
+		if ((fd = open_gamepad(ents[i]->d_name)) < 0)
+			continue;
+		attach(&u, fd, ents[i]->d_name);
+		if (!port_active(u.port))
+			retry_after(&u, 1);
+	}
+	if (n >= 0)
+		free(ents);
+}
+
+static int open_uevents(void)
+{
+	struct sockaddr_nl a = { .nl_family = AF_NETLINK, .nl_groups = 1 };
+	int fd = socket(AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, NETLINK_KOBJECT_UEVENT);
+
+	if (fd >= 0 && bind(fd, (struct sockaddr *)&a, sizeof a)) {
+		close(fd);
+		fd = -1;
+	}
+	return fd;
+}
+
+/* ------------------------------------------------------------------ main loop */
+
+static void on_signal(int sig)
+{
+	(void)sig;
+	stopping = 1;
+}
+
+static int run(void)
+{
+	int lock, uev, i;
+	int64_t next_scan = 0;
+	char junk[4096];
+
+	lock = open("/tmp/8bitdo-driver.lock", O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+	if (lock >= 0 && flock(lock, LOCK_EX | LOCK_NB)) {
+		logmsg("already running");
+		return 1;
+	}
+	for (i = 0; i < MAX_PADS; i++) {
+		pads[i].player = i + 1;
+		pads[i].ufd = pads[i].usb = pads[i].evdev = -1;
+	}
+	signal(SIGTERM, on_signal);
+	signal(SIGINT, on_signal);
+	signal(SIGHUP, SIG_IGN);
+	signal(SIGPIPE, SIG_IGN);
+	uev = open_uevents();
+	logmsg("8bitdo-driver %s started", VERSION);
+
+	while (!stopping) {
+		struct pollfd pfd[1 + 2 * MAX_PADS];
+		int64_t now = now_ms();
+		int timeout = SCAN_MS, n;
+
+		if (now >= next_scan) {
+			scan();
+			next_scan = now_ms() + SCAN_MS;
+		}
+		pfd[0] = (struct pollfd){ .fd = uev, .events = POLLIN };
+		for (i = 0; i < MAX_PADS; i++) {
+			struct pad *p = &pads[i];
+			now = now_ms();
+			if (p->usb >= 0)
+				xinput_timers(p, now);
+			if (p->dead)
+				detach(p), p->dead = 0;
+			if (p->ufd >= 0 && p->expires && now >= p->expires)
+				pad_destroy(p);
+			/* usbfs signals finished transfers with POLLOUT, a lost device with POLLHUP */
+			pfd[1 + 2 * i] = (struct pollfd){ .fd = p->usb >= 0 ? p->usb : p->evdev,
+							  .events = p->usb >= 0 ? POLLOUT : POLLIN };
+			pfd[2 + 2 * i] = (struct pollfd){ .fd = p->ufd, .events = POLLIN };
+			if (p->usb >= 0) {
+				int j;
+				if (p->out.busy || p->in_retry)
+					timeout = timeout < 100 ? timeout : 100;
+				for (j = 0; j < MAX_EFFECTS; j++)
+					if (p->fx[j].ends > 0)
+						timeout = timeout < 10 ? timeout : 10;
+			}
+		}
+		n = poll(pfd, 1 + 2 * MAX_PADS, timeout);
+		if (n <= 0)
+			continue;
+		if (pfd[0].revents) {
+			while (recv(uev, junk, sizeof junk, 0) > 0)
+				;
+			next_scan = 0;
+		}
+		for (i = 0; i < MAX_PADS; i++) {
+			struct pad *p = &pads[i];
+			if (pfd[1 + 2 * i].revents) {
+				if (p->usb >= 0) {
+					xinput_reap(p);
+					if (pfd[1 + 2 * i].revents & (POLLHUP | POLLERR | POLLNVAL))
+						p->dead = 1;
+				} else if (p->evdev >= 0) {
+					dinput_read(p);
+				}
+			}
+			if (pfd[2 + 2 * i].revents & POLLIN)
+				pad_requests(p);
+		}
+	}
+	for (i = 0; i < MAX_PADS; i++) {
+		detach(&pads[i]);
+		pad_destroy(&pads[i]);
+	}
+	logmsg("stopped");
+	return 0;
+}
+
+/* ------------------------------------------------------------------ probe */
+
+static void probe_interfaces(const struct usbdev *u)
+{
+	char pat[PATH_MAX], drv[PATH_MAX], c[8], s[8], pr[8];
+	struct dirent **ents;
+	ssize_t len;
+	int n, i;
+
+	n = scandir(u->path, &ents, NULL, versionsort);
+	for (i = 0; i < n; free(ents[i++])) {
+		if (!strchr(ents[i]->d_name, ':'))
+			continue;
+		snprintf(pat, sizeof pat, "%.2000s/%s", u->path, ents[i]->d_name);
+		if (sysread(pat, "bInterfaceClass", c, sizeof c))
+			continue;
+		sysread(pat, "bInterfaceSubClass", s, sizeof s);
+		sysread(pat, "bInterfaceProtocol", pr, sizeof pr);
+		strncat(pat, "/driver", sizeof pat - strlen(pat) - 1);
+		len = readlink(pat, drv, sizeof drv - 1);
+		drv[len > 0 ? len : 0] = 0;
+		printf("      interface %s class %s/%s/%s driver %s\n", ents[i]->d_name, c, s, pr,
+		       len > 0 ? strrchr(drv, '/') + 1 : "(none)");
+	}
+	if (n >= 0)
+		free(ents);
+}
+
+static int probe(void)
+{
+	struct dirent **ents;
+	struct utsname un;
+	struct usbdev u;
+	char path[PATH_MAX], b[256];
+	int n, i, fd, found = 0, usable = 0;
+
+	uname(&un);
+	printf("8bitdo-driver %s (%d-bit)\nkernel   %s %s\n", VERSION, (int)sizeof(void *) * 8,
+	       un.release, un.machine);
+	printf("user     uid %d%s\n", (int)getuid(), getuid() ? "  <-- must be root" : "");
+	fd = open_uinput(O_RDWR | O_NONBLOCK);
+	printf("uinput   %s\n", fd >= 0 ? "ok" : strerror(errno));
+	if (fd >= 0)
+		close(fd);
+	printf("usbfs    /dev/bus/usb %s\n", access("/dev/bus/usb", F_OK) ? "missing (will use mknod)" : "ok");
+	printf("xpad     %s\n", access("/sys/bus/usb/drivers/xpad", F_OK) ? "not in this kernel" : "present");
+	fd = open("/tmp/8bitdo-driver.lock", O_RDWR | O_CLOEXEC);
+	printf("driver   %s\n", fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) ? "running" : "not running");
+	if (fd >= 0)
+		close(fd);
+
+	printf("\nUSB devices:\n");
+	n = scandir("/sys/bus/usb/devices", &ents, is_usb_dir, versionsort);
+	for (i = 0; i < n; free(ents[i++])) {
+		const char *verdict;
+		snprintf(path, sizeof path, "/sys/bus/usb/devices/%s", ents[i]->d_name);
+		if (read_usbdev(path, &u))
+			continue;
+		if (is_ours(&u)) {
+			found = 1;
+			if (is_idle(&u))
+				verdict = "8BitDo adapter, IDLE: no controller connected to it";
+			else if (u.ifnum >= 0)
+				verdict = "8BitDo adapter in X-input mode: supported", usable = 1;
+			else if (u.hid)
+				verdict = "8BitDo adapter in HID (D-input) mode: supported if listed as a gamepad below",
+				usable = 1;
+			else
+				verdict = "8BitDo adapter in an unsupported mode: switch the controller to X-input";
+		} else if (u.ifnum >= 0) {
+			verdict = "Xbox 360-type pad from another vendor: ignored unless --id is given";
+		} else {
+			verdict = "ignored";
+		}
+		printf("  %-8s %04x:%04x \"%s\" \"%s\"\n      -> %s\n", u.port, u.vid, u.pid, u.maker,
+		       u.product, verdict);
+		if (u.ifnum >= 0)
+			printf("      endpoints in %02x out %02x\n", u.ep_in, u.ep_out);
+		probe_interfaces(&u);
+	}
+	if (n >= 0)
+		free(ents);
+
+	printf("\nGamepads the TV's apps can see:\n");
+	n = scandir("/sys/class/input", &ents, is_event, versionsort);
+	for (i = 0; i < n; free(ents[i++])) {
+		if ((fd = open_gamepad(ents[i]->d_name)) < 0)
+			continue;
+		close(fd);
+		snprintf(path, sizeof path, "/sys/class/input/%s/device", ents[i]->d_name);
+		sysread(path, "name", b, sizeof b);
+		printf("  %s \"%s\"", ents[i]->d_name, b);
+		sysread(path, "phys", b, sizeof b);
+		printf(" %s%s\n", b, strstr(b, "8bitdo-driver") ? "  <-- created by this driver" : "");
+	}
+	if (n >= 0)
+		free(ents);
+
+	printf("\nResult: %s\n",
+	       !found ? "no 8BitDo adapter found on USB" :
+	       usable ? "a usable adapter is plugged in" : "adapter found, but not usable in its current state");
+	return !usable;
+}
+
+static void usage(void)
+{
+	fputs("usage: 8bitdo-driver [run|probe] [options]\n"
+	      "  run               run the driver in the foreground (default)\n"
+	      "  probe             show what the TV sees, change nothing\n"
+	      "  -v, --verbose     log every input report\n"
+	      "  --id VID:PID      also handle this USB device (hex; repeatable)\n"
+	      "  --all             handle Xbox 360-type pads of every vendor\n"
+	      "  --no-rumble       do not offer rumble to apps\n"
+	      "  --no-dinput       leave adapters in D-input mode alone\n"
+	      "  --version\n", stderr);
+}
+
+int main(int argc, char **argv)
+{
+	int i, do_probe = 0;
+
+	for (i = 1; i < argc; i++) {
+		const char *a = argv[i];
+		if (!strcmp(a, "run")) {
+			do_probe = 0;
+		} else if (!strcmp(a, "probe")) {
+			do_probe = 1;
+		} else if (!strcmp(a, "-v") || !strcmp(a, "--verbose")) {
+			verbose = 1;
+		} else if (!strcmp(a, "--all")) {
+			opt_all = 1;
+		} else if (!strcmp(a, "--no-rumble")) {
+			opt_rumble = 0;
+		} else if (!strcmp(a, "--no-dinput")) {
+			opt_dinput = 0;
+		} else if (!strcmp(a, "--version")) {
+			puts(VERSION);
+			return 0;
+		} else if (!strcmp(a, "--id") && i + 1 < argc && n_extra_ids < MAX_EXTRA_IDS &&
+			   sscanf(argv[i + 1], "%4x:%4x", &extra_ids[n_extra_ids].vid,
+				  &extra_ids[n_extra_ids].pid) == 2) {
+			n_extra_ids++;
+			i++;
+		} else {
+			usage();
+			return 2;
+		}
+	}
+	return do_probe ? probe() : run();
+}

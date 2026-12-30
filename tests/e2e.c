@@ -1,0 +1,453 @@
+/*
+ * End-to-end test, run as root inside a throwaway VM (see tests/run-vm.sh).
+ *
+ * Emulates USB adapters on the kernel's virtual USB controller (vhci-hcd, USB/IP protocol)
+ * and checks what the driver publishes through uinput. The emulated X-input adapter behaves
+ * like the real one: it reports nothing until it receives the Xbox 360 LED packet.
+ *
+ * usage: e2e <path to 8bitdo-driver>
+ */
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+#include <linux/input.h>
+
+#define VHCI "/sys/devices/platform/vhci_hcd.0/"
+#define MAXQ 64
+
+static int failures;
+#define CHECK(c, ...) do { int ok_ = !!(c); if (!ok_) failures++; \
+	printf("%s  ", ok_ ? "ok  " : "FAIL"); printf(__VA_ARGS__); puts(""); fflush(stdout); } while (0)
+
+/* ---------------------------------------------------------------- emulator */
+
+struct emu {
+	uint16_t vid, pid;
+	const char *product;
+	int hid;
+	uint8_t ep_in, ep_out;
+	int port, sock;
+	pthread_t thr;
+	pthread_mutex_t mu;
+	int awake, led, caps;
+	uint8_t rumble[MAXQ][2];
+	int n_rumble;
+	uint32_t pend[MAXQ];
+	int n_pend;
+	uint8_t q[MAXQ][32];
+	int qlen[MAXQ], n_q;
+};
+
+/* Gamepad: 16 buttons, hat, X Y Z Rz, Accelerator, Brake (8BitDo D-input layout) */
+static const uint8_t hid_desc[] = {
+	0x05, 0x01, 0x09, 0x05, 0xa1, 0x01,
+	0x05, 0x09, 0x19, 0x01, 0x29, 0x10, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x10, 0x81, 0x02,
+	0x05, 0x01, 0x09, 0x39, 0x15, 0x00, 0x25, 0x07, 0x75, 0x04, 0x95, 0x01, 0x81, 0x42,
+	0x75, 0x04, 0x95, 0x01, 0x81, 0x01,
+	0x09, 0x30, 0x09, 0x31, 0x09, 0x32, 0x09, 0x35, 0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08, 0x95, 0x04, 0x81, 0x02,
+	0x05, 0x02, 0x09, 0xc4, 0x09, 0xc5, 0x95, 0x02, 0x81, 0x02,
+	0xc0,
+};
+
+static int rd(int fd, void *b, size_t n)
+{
+	size_t o = 0;
+	while (o < n) {
+		ssize_t r = read(fd, (char *)b + o, n - o);
+		if (r <= 0)
+			return -1;
+		o += r;
+	}
+	return 0;
+}
+
+static void reply(struct emu *e, uint32_t cmd, uint32_t seq, int status, int actual, const void *data, int len)
+{
+	uint32_t h[12] = { htonl(cmd), htonl(seq), 0, 0, 0, htonl(status), htonl(actual), 0, 0, 0, 0, 0 };
+	uint8_t out[48 + 256];
+	memcpy(out, h, 48);
+	if (len)
+		memcpy(out + 48, data, len);
+	if (write(e->sock, out, 48 + len) < 0) { }
+}
+
+static void pump(struct emu *e)
+{
+	while (e->n_pend && e->n_q) {
+		reply(e, 3, e->pend[0], 0, e->qlen[0], e->q[0], e->qlen[0]);
+		memmove(e->pend, e->pend + 1, --e->n_pend * sizeof *e->pend);
+		memmove(e->q, e->q + 1, --e->n_q * sizeof *e->q);
+		memmove(e->qlen, e->qlen + 1, e->n_q * sizeof *e->qlen);
+	}
+}
+
+static int descriptor(struct emu *e, const uint8_t *s, uint8_t *o)
+{
+	const char *str;
+	int i;
+
+	switch (s[3]) {
+	case 1: {
+		uint8_t d[18] = { 18, 1, 0, 2, e->hid ? 0 : 0xff, e->hid ? 0 : 0xff, e->hid ? 0 : 0xff, 64,
+			e->vid, e->vid >> 8, e->pid, e->pid >> 8, 0x14, 1, 1, 2, 0, 1 };
+		memcpy(o, d, 18);
+		return 18;
+	}
+	case 2:
+		if (e->hid) {
+			uint8_t d[34] = { 9, 2, 34, 0, 1, 1, 0, 0xa0, 250, 9, 4, 0, 0, 1, 3, 0, 0, 0,
+				9, 0x21, 0x11, 1, 0, 1, 0x22, sizeof hid_desc, 0, 7, 5, e->ep_in, 3, 32, 0, 4 };
+			memcpy(o, d, sizeof d);
+			return sizeof d;
+		} else {
+			uint8_t d[49] = { 9, 2, 49, 0, 1, 1, 0, 0xa0, 250, 9, 4, 0, 0, 2, 0xff, 0x5d, 1, 0,
+				17, 0x21, 0, 1, 1, 0x25, e->ep_in, 20, 0, 0, 0, 0, 0x13, e->ep_out, 8, 0, 0,
+				7, 5, e->ep_in, 3, 32, 0, 4, 7, 5, e->ep_out, 3, 32, 0, 8 };
+			memcpy(o, d, sizeof d);
+			return sizeof d;
+		}
+	case 3:
+		if (!s[2]) {
+			memcpy(o, "\x04\x03\x09\x04", 4);
+			return 4;
+		}
+		str = s[2] == 1 ? "8BitDo" : e->product;
+		if (e->vid != 0x2dc8 && s[2] == 1)
+			str = "Other";
+		o[0] = 2 + 2 * strlen(str);
+		o[1] = 3;
+		for (i = 0; str[i]; i++)
+			o[2 + 2 * i] = str[i], o[3 + 2 * i] = 0;
+		return o[0];
+	case 0x22:
+		memcpy(o, hid_desc, sizeof hid_desc);
+		return e->hid ? (int)sizeof hid_desc : -1;
+	}
+	return -1;
+}
+
+static void *emu_main(void *arg)
+{
+	struct emu *e = arg;
+	uint32_t h[12];
+
+	while (!rd(e->sock, h, 48)) {
+		uint32_t cmd = ntohl(h[0]), seq = ntohl(h[1]), in = ntohl(h[3]), ep = ntohl(h[4]);
+		int len = ntohl(h[6]), n = 0, i;
+		uint8_t data[4096], *setup = (uint8_t *)&h[10];
+
+		pthread_mutex_lock(&e->mu);
+		if (cmd == 2) {
+			uint32_t victim = ntohl(h[5]);
+			int st = 0;
+			for (i = 0; i < e->n_pend; i++)
+				if (e->pend[i] == victim) {
+					memmove(e->pend + i, e->pend + i + 1, (--e->n_pend - i) * sizeof *e->pend);
+					st = -ECONNRESET;
+					break;
+				}
+			reply(e, 4, seq, st, 0, NULL, 0);
+		} else if (ep == 0) {
+			if (!in && len)
+				rd(e->sock, data, len);
+			if ((setup[0] & 0x80) && setup[1] == 6)
+				n = descriptor(e, setup, data);
+			else if (setup[0] == 0xc1 && setup[1] == 1 && !e->hid)
+				memset(data, 0, n = 20), e->caps++;
+			else if (setup[0] & 0x80)
+				memset(data, 0, n = 2);
+			if (n > len)
+				n = len;
+			if (!in)
+				reply(e, 3, seq, 0, len, NULL, 0);
+			else if (n < 0)
+				reply(e, 3, seq, -EPIPE, 0, NULL, 0);
+			else
+				reply(e, 3, seq, 0, n, data, n);
+		} else if (in) {
+			if (e->n_pend < MAXQ)
+				e->pend[e->n_pend++] = seq;
+			pump(e);
+		} else {
+			rd(e->sock, data, len);
+			reply(e, 3, seq, 0, len, NULL, 0);
+			if (len == 3 && data[0] == 1 && data[1] == 3)
+				e->awake = 1, e->led = data[2];
+			if (len == 8 && data[0] == 0 && data[1] == 8 && e->n_rumble < MAXQ) {
+				e->rumble[e->n_rumble][0] = data[3];
+				e->rumble[e->n_rumble++][1] = data[4];
+			}
+		}
+		pthread_mutex_unlock(&e->mu);
+	}
+	return NULL;
+}
+
+static int wr(const char *path, const char *s)
+{
+	int fd = open(path, O_WRONLY), r;
+	if (fd < 0)
+		return -1;
+	r = write(fd, s, strlen(s));
+	close(fd);
+	return r < 0 ? -1 : 0;
+}
+
+static struct emu *plug(int port, uint16_t vid, uint16_t pid, const char *product, int hid, int in, int out)
+{
+	struct emu *e = calloc(1, sizeof *e);
+	int sv[2];
+	char b[64];
+
+	e->vid = vid, e->pid = pid, e->product = product, e->hid = hid;
+	e->ep_in = in, e->ep_out = out, e->port = port;
+	e->awake = hid;
+	pthread_mutex_init(&e->mu, NULL);
+	if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv))
+		exit(3);
+	e->sock = sv[1];
+	pthread_create(&e->thr, NULL, emu_main, e);
+	snprintf(b, sizeof b, "%d %d %d %d", port, sv[0], (1 << 16) | (port + 2), 2);
+	if (wr(VHCI "attach", b))
+		perror("vhci attach"), exit(3);
+	close(sv[0]);
+	return e;
+}
+
+static void unplug(struct emu *e)
+{
+	char b[16];
+	snprintf(b, sizeof b, "%d", e->port);
+	wr(VHCI "detach", b);
+	pthread_join(e->thr, NULL);
+	close(e->sock);
+}
+
+/* A sleeping adapter drops everything, as the real one does. */
+static void report(struct emu *e, const uint8_t *d, int n)
+{
+	pthread_mutex_lock(&e->mu);
+	if (e->awake && e->n_q < MAXQ) {
+		memcpy(e->q[e->n_q], d, n);
+		e->qlen[e->n_q++] = n;
+		pump(e);
+	}
+	pthread_mutex_unlock(&e->mu);
+}
+
+/* ---------------------------------------------------------------- observing */
+
+static void ms(int n) { usleep(n * 1000); }
+
+static int64_t clock_ms(void)
+{
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return t.tv_sec * 1000LL + t.tv_nsec / 1000000;
+}
+
+#define WAIT(cond, tmo) ({ int64_t end_ = clock_ms() + (tmo); int r_; \
+	while (!(r_ = !!(cond)) && clock_ms() < end_) ms(20); r_; })
+
+/* The driver's virtual pads, oldest first. */
+static int list_pads(char out[][32], int max)
+{
+	struct dirent **d;
+	int n = scandir("/sys/class/input", &d, NULL, versionsort), i, c = 0;
+
+	for (i = 0; i < n; i++) {
+		char p[600], b[64] = "";
+		int fd;
+		if (!strncmp(d[i]->d_name, "event", 5)) {
+			snprintf(p, sizeof p, "/sys/class/input/%s/device/phys", d[i]->d_name);
+			if ((fd = open(p, O_RDONLY)) >= 0) {
+				if (read(fd, b, sizeof b - 1) < 0) { }
+				close(fd);
+				if (strstr(b, "8bitdo-driver") && c < max)
+					snprintf(out[c++], 32, "%.31s", d[i]->d_name);
+			}
+		}
+		free(d[i]);
+	}
+	free(d);
+	return c;
+}
+
+static int npads(void)
+{
+	char n[8][32];
+	return list_pads(n, 8);
+}
+
+static int open_pad(int idx)
+{
+	char n[8][32], p[64];
+	if (list_pads(n, 8) <= idx)
+		return -1;
+	snprintf(p, sizeof p, "/dev/input/%s", n[idx]);
+	return open(p, O_RDWR | O_NONBLOCK);
+}
+
+static int key(int fd, int code)
+{
+	uint8_t k[KEY_MAX / 8 + 1] = { 0 };
+	ioctl(fd, EVIOCGKEY(sizeof k), k);
+	return k[code / 8] >> (code % 8) & 1;
+}
+
+static int ax(int fd, int code)
+{
+	struct input_absinfo a = { 0 };
+	ioctl(fd, EVIOCGABS(code), &a);
+	return a.value;
+}
+
+static pid_t start(const char *bin, const char *a1, const char *a2)
+{
+	pid_t p = fork();
+	if (!p) {
+		execl(bin, bin, a1, a2, NULL);
+		_exit(127);
+	}
+	return p;
+}
+
+static int driver_of(const char *want)
+{
+	char b[256] = "";
+	int n = readlink("/sys/bus/usb/devices/1-1:1.0/driver", b, sizeof b - 1);
+	return n > 0 && strstr(b, want) != NULL;
+}
+
+int main(int argc, char **argv)
+{
+	static const uint8_t press[20] = { 0, 20, 0x01 | 0x10, 0x10 | 0x01, 200, 7,
+		0xff, 0x7f, 0xff, 0x7f, 0x00, 0x80, 0x00, 0x80 };
+	static const uint8_t none[20] = { 0, 20 };
+	struct emu *a, *b, *c, *d;
+	int fd, fd2, st;
+	pid_t drv;
+
+	if (argc < 2)
+		return 2;
+
+	/* --- X-input, on an ID and endpoints other than the well-known ones; no xpad loaded */
+	a = plug(0, 0x2dc8, 0x3106, "8BitDo Ultimate Wireless Controller", 0, 0x81, 0x02);
+	b = plug(1, 0x2dc8, 0x3016, "8BitDo IDLE", 0, 0x84, 0x05);
+	c = plug(2, 0x045e, 0x028e, "Controller", 0, 0x81, 0x01);
+	ms(1500);
+	report(a, press, 20);
+	CHECK(!a->awake, "adapter is silent before the driver runs");
+	drv = start(argv[1], "run", "--verbose");
+	CHECK(WAIT(npads() == 1, 5000), "virtual pad appears for 2dc8:3106");
+	CHECK(WAIT(a->awake, 3000), "adapter received the LED wake-up packet");
+	CHECK(a->led == 2 && a->caps >= 2, "LED is player 1, capability requests sent");
+	fd = open_pad(0);
+	CHECK(fd >= 0, "pad event device opens");
+	report(a, press, 20);
+	CHECK(WAIT(key(fd, BTN_A), 2000), "A pressed");
+	CHECK(key(fd, BTN_START) && key(fd, BTN_TL) && !key(fd, BTN_B) && !key(fd, BTN_TR), "other buttons");
+	CHECK(ax(fd, ABS_HAT0Y) == -1 && ax(fd, ABS_HAT0X) == 0, "d-pad up");
+	CHECK(ax(fd, ABS_X) == 32767 && ax(fd, ABS_Y) == -32768, "left stick right/up");
+	CHECK(ax(fd, ABS_RX) == -32768 && ax(fd, ABS_RY) == 32767, "right stick left/down");
+	CHECK(ax(fd, ABS_Z) == 200 && ax(fd, ABS_RZ) == 7, "triggers");
+	CHECK(!b->awake && !c->awake, "IDLE adapter and other vendors' pads left alone");
+
+	/* --- rumble */
+	struct ff_effect fx = { .type = FF_RUMBLE, .id = -1, .replay = { .length = 300 },
+		.u.rumble = { .strong_magnitude = 0xc000, .weak_magnitude = 0x4000 } };
+	struct input_event play = { .type = EV_FF, .value = 1 };
+	CHECK(!ioctl(fd, EVIOCSFF, &fx), "rumble effect uploads");
+	play.code = fx.id;
+	CHECK(write(fd, &play, sizeof play) == sizeof play && WAIT(a->n_rumble >= 1, 1000) &&
+	      a->rumble[0][0] == 0xc0 && a->rumble[0][1] == 0x40, "motors start");
+	CHECK(WAIT(a->n_rumble >= 2, 2000) && !a->rumble[1][0] && !a->rumble[1][1], "motors stop by themselves");
+	report(a, none, 20);
+	CHECK(WAIT(!key(fd, BTN_A), 2000), "input still works after rumble");
+
+	/* --- second player */
+	unplug(b);
+	b = plug(1, 0x2dc8, 0x310b, "8BitDo Ultimate 2 Wireless", 0, 0x84, 0x05);
+	CHECK(WAIT(npads() == 2 && b->awake, 6000) && b->led == 3, "second adapter is player 2");
+	fd2 = open_pad(1);
+	report(b, press, 20);
+	CHECK(WAIT(key(fd2, BTN_A), 2000) && !key(fd, BTN_A), "players are independent");
+
+	/* --- unplug while holding buttons, plug back in */
+	report(a, press, 20);
+	CHECK(WAIT(key(fd, BTN_A), 2000), "A held");
+	unplug(a);
+	CHECK(WAIT(!key(fd, BTN_A), 3000) && ax(fd, ABS_X) == 0, "unplugging releases everything");
+	CHECK(npads() == 2, "pad survives a short disconnect");
+	a = plug(0, 0x2dc8, 0x3106, "8BitDo Ultimate Wireless Controller", 0, 0x81, 0x02);
+	CHECK(WAIT(a->awake, 5000) && a->led == 2, "returning adapter is player 1 again");
+	report(a, press, 20);
+	CHECK(WAIT(key(fd, BTN_A), 2000), "same pad works after reconnecting");
+	unplug(b);
+	CHECK(WAIT(npads() == 1, 20000), "pad is removed once its adapter stays away");
+	close(fd2);
+
+	/* --- D-input (HID) adapter */
+	d = plug(1, 0x2dc8, 0x3013, "8BitDo Ultimate Wireless Controller", 1, 0x81, 0);
+	CHECK(WAIT(npads() == 2, 6000), "virtual pad appears for a D-input adapter");
+	fd2 = open_pad(1);
+	CHECK(ax(fd2, ABS_X) == 0 && ax(fd2, ABS_RY) == 0 && !ax(fd2, ABS_HAT0X), "neutral at rest");
+	/* A, X, L1, start, home; hat right; sticks; R2 full, L2 partly */
+	static const uint8_t hp[] = { 0x01 | 0x08 | 0x40, 0x08 | 0x10, 0x02, 255, 0, 0, 255, 255, 100 };
+	static const uint8_t hn[] = { 0, 0, 0x08, 128, 128, 128, 128, 0, 0 };
+	report(d, hp, sizeof hp);
+	CHECK(WAIT(key(fd2, BTN_A), 2000), "A pressed");
+	CHECK(key(fd2, BTN_X) && key(fd2, BTN_TL) && key(fd2, BTN_START) && key(fd2, BTN_MODE) &&
+	      !key(fd2, BTN_B) && !key(fd2, BTN_Y), "other buttons");
+	CHECK(ax(fd2, ABS_HAT0X) == 1, "d-pad right");
+	CHECK(ax(fd2, ABS_X) == 32767 && ax(fd2, ABS_Y) == -32768, "left stick");
+	CHECK(ax(fd2, ABS_RX) == -32768 && ax(fd2, ABS_RY) == 32767, "right stick");
+	CHECK(ax(fd2, ABS_RZ) == 255 && ax(fd2, ABS_Z) == 100, "triggers");
+	report(d, hn, sizeof hn);
+	CHECK(WAIT(!key(fd2, BTN_A), 2000) && !ax(fd2, ABS_X) && !ax(fd2, ABS_RX) && !ax(fd2, ABS_RY), "neutral again");
+	close(fd2);
+
+	/* --- probe */
+	pid_t pr = start(argv[1], "probe", NULL);
+	waitpid(pr, &st, 0);
+	CHECK(WIFEXITED(st) && !WEXITSTATUS(st), "probe reports a usable adapter");
+
+	unplug(d);
+
+	/* --- clean shutdown */
+	kill(drv, SIGTERM);
+	waitpid(drv, &st, 0);
+	CHECK(WIFEXITED(st) && !WEXITSTATUS(st) && !npads(), "clean exit removes the pads");
+	close(fd);
+
+	/* --- with the kernel's xpad driver competing, as on webOS 25 */
+	if (system("/bin/busybox modprobe ff-memless; /bin/busybox modprobe xpad")) { }
+	CHECK(WAIT(driver_of("xpad"), 5000), "xpad bound to the adapter");
+	a->awake = 0;
+	drv = start(argv[1], "run", NULL);
+	CHECK(WAIT(npads() == 1 && a->awake, 6000) && driver_of("usbfs"), "driver takes over from xpad");
+	fd = open_pad(0);
+	report(a, press, 20);
+	CHECK(WAIT(key(fd, BTN_A), 2000), "input works");
+	close(fd);
+	kill(drv, SIGTERM);
+	waitpid(drv, &st, 0);
+	CHECK(WAIT(driver_of("xpad"), 3000), "adapter is handed back to xpad on exit");
+
+	printf("E2E %s (%d failures)\n", failures ? "FAILED" : "PASSED", failures);
+	return !!failures;
+}

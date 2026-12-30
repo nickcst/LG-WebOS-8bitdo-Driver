@@ -1,0 +1,61 @@
+#!/bin/sh
+# Boot an ARM64 Linux VM per driver binary and run tests/e2e.c in it.
+# KROOT may point at already unpacked Ubuntu arm64 kernel, modules and busybox-static packages.
+set -e
+cd "$(dirname "$0")/.."
+KVER=${KVER:-6.8.0-163}
+POOL=http://ports.ubuntu.com/ubuntu-ports/pool/main
+KROOT=${KROOT:-build/kroot}
+if [ ! -d "$KROOT" ]; then
+	mkdir -p build/debs
+	for f in l/linux/linux-image-unsigned-$KVER-generic_$KVER.${KVER##*-}_arm64.deb \
+	         l/linux/linux-modules-$KVER-generic_$KVER.${KVER##*-}_arm64.deb \
+	         l/linux/linux-modules-extra-$KVER-generic_$KVER.${KVER##*-}_arm64.deb \
+	         b/busybox/busybox-static_1.36.1-6ubuntu3.1_arm64.deb; do
+		curl -sSf -o "build/debs/$(basename "$f")" "$POOL/$f"
+		dpkg-deb -x "build/debs/$(basename "$f")" "$KROOT"
+	done
+fi
+R=build/initramfs
+rm -rf $R
+M=$R/lib/modules/$KVER-generic
+mkdir -p $R/bin $R/dev $R/proc $R/sys $R/tmp $M
+SRC=$KROOT/lib/modules/$KVER-generic
+for m in usbip-core vhci-hcd hid usbhid hid-generic ff-memless xpad joydev; do
+	zstd -dqf "$(find "$SRC" -name "$m.ko.zst")" -o "$M/$m.ko"
+done
+cp "$SRC/modules.order" "$SRC/modules.builtin" "$M/"
+depmod -b $R "$KVER-generic"
+cp "$(find "$KROOT" -name busybox -type f)" build/e2e bin/8bitdo-driver-* $R/bin/
+mkdir $R/repo
+cp -r install.sh uninstall.sh 8bitdo-start bin tests $R/repo/
+cat > $R/init <<'INIT'
+#!/bin/busybox sh
+/bin/busybox --install -s /bin
+export PATH=/bin
+mount -t proc p /proc; mount -t sysfs s /sys; mount -t devtmpfs d /dev
+for m in vhci-hcd usbhid hid-generic; do modprobe $m; done
+read -r line < /proc/cmdline
+bin=${line##*drv=}
+e2e /bin/$bin
+sh /repo/tests/install-test.sh
+poweroff -f
+INIT
+chmod +x $R/init
+(cd $R && find . | cpio -o -H newc --quiet | gzip -1) > build/initramfs.gz
+
+for arch in armv7 aarch64; do
+	timeout 280 qemu-system-aarch64 -M virt -cpu cortex-a57 -smp 2 -m 512 -nographic -no-reboot \
+		-kernel "$(find "$KROOT/boot" -name 'vmlinuz*')" -initrd build/initramfs.gz \
+		-append "console=ttyAMA0 quiet loglevel=3 rdinit=/init drv=8bitdo-driver-$arch" \
+		> build/e2e-$arch.log 2>&1 < /dev/null &
+done
+wait
+rc=0
+for arch in armv7 aarch64; do
+	echo "== $arch: $(grep -a '^E2E' build/e2e-$arch.log || echo 'did not finish')"
+	grep -a '^INSTALL' build/e2e-$arch.log || true
+	grep -a '^FAIL' build/e2e-$arch.log || true
+	grep -aq '^E2E PASSED' build/e2e-$arch.log && grep -aq '^INSTALL PASSED' build/e2e-$arch.log || rc=1
+done
+exit $rc
