@@ -218,6 +218,18 @@ const check = (ok, what) => { console.log((ok ? 'ok    ' : 'FAIL  ') + what); if
   await shot('live');
   await page.evaluate(() => { window.pad = null; });
 
+  // going Home with a change that is not saved yet
+  const hide = h => page.evaluate(v => { Object.defineProperty(document, 'hidden', { configurable: true, get: () => v });
+    document.dispatchEvent(new Event('visibilitychange')); }, h);
+  await row('Swap'); await key('ArrowLeft');
+  await page.evaluate(() => { window.left = false; });
+  await hide(true);
+  check(await page.waitForFunction(() => window.left, null, { timeout: 8000 }).then(() => true, () => false), 'closes when another app takes over');
+  check(!/--swap-ab/.test(options()), 'after saving the last change');
+  await hide(false);
+  await key('ArrowRight');
+  check(await waitOptions(/--swap-ab/), 'and still works if it stays open');
+
   await row('Diagnostics'); await key('Enter');
   check(await waitText('.log', 'Log:'), 'diagnostics');
   await key('Enter');

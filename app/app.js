@@ -865,8 +865,17 @@
     if (!document.hidden) animate();
   }
 
+  /* The TV stops turning controller presses into keys for an app that reads the controller itself,
+   * and Home needs those keys. So do not stay in the background: end, once nothing is under way. */
+  function leave() {
+    if (!document.hidden) return;
+    if (saveTimer) { clearTimeout(saveTimer); commit(); }
+    if (saving || busy) { setTimeout(leave, 300); return; }
+    window.close();
+  }
+
   document.addEventListener('visibilitychange', function () {
-    if (document.hidden) return;
+    if (document.hidden) { cancelAnimationFrame(frameId); leave(); return; }
     refresh();
     animate();
   });
