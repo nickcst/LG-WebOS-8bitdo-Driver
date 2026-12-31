@@ -1069,7 +1069,8 @@ static int submit(struct pad *p, struct xfer *x, int type, int ep, int len)
 	x->urb.buffer_length = len;
 	x->urb.usercontext = x;
 	if (ioctl(p->usb, USBDEVFS_SUBMITURB, &x->urb)) {
-		if (errno == ENODEV || errno == ESHUTDOWN)
+		/* EBUSY: the TV slept or reset the port, and the kernel gave the adapter to xpad */
+		if (errno == ENODEV || errno == ESHUTDOWN || errno == EBUSY)
 			p->dead = 1;
 		else
 			logmsg("player %d: USB submit on endpoint %02x: %s", p->player, ep, strerror(errno));
@@ -1786,14 +1787,20 @@ static int idle_in_use(const struct usbdev *u, const char *evname)
 	struct event ev[32];
 	int i, j, n, fd;
 
-	for (i = 0; i < MAX_PADS; i++)
-		if (tab[i].bus == u->bus && tab[i].dev == u->dev)
+	for (i = 0; i < MAX_PADS; i++) {
+		struct { uint16_t id[4]; } id;
+		if (tab[i].bus != u->bus || tab[i].dev != u->dev)
+			continue;
+		if (!ioctl(tab[i].fd, EVIOCGID, &id))
 			break;
+		close(tab[i].fd);       /* another adapter got the same number, after a sleep of the TV */
+		tab[i].bus = tab[i].dev = 0;
+	}
 	if (i == MAX_PADS) {
 		if ((fd = open_gamepad(evname)) < 0)
 			return 0;
 		i = next++ % MAX_PADS;
-		if (tab[i].bus && !tab[i].used)
+		if (tab[i].bus)
 			close(tab[i].fd);
 		tab[i].bus = u->bus;
 		tab[i].dev = u->dev;
@@ -1806,8 +1813,6 @@ static int idle_in_use(const struct usbdev *u, const char *evname)
 		for (j = 0; j < n / (int)sizeof *ev; j++)
 			tab[i].used |= (ev[j].type == EV_KEY && ev[j].value == 1) ||
 				       (ev[j].type == EV_SYN && ev[j].code == SYN_DROPPED);
-	if (tab[i].used)
-		close(tab[i].fd);
 	return tab[i].used;
 }
 
@@ -1960,6 +1965,8 @@ static int home_line(const char *s)
 
 /* "state":"Active", "Active Standby", "Suspend", "Screen Off", ...; with "processing" on the way
  * from one to another. Spaces are gone already. */
+static int watch_again;         /* the TV was off: its services may have forgotten the driver */
+
 static int power_line(const char *s)
 {
 	const char *f = s ? strstr(s, "\"state\":\"") : NULL;
@@ -1972,8 +1979,11 @@ static int power_line(const char *s)
 	tv_changing = f && strstr(s, "\"processing\":");
 	if (f)
 		sscanf(f + 9, "%31[^\"]", tv_state);
-	if (strcmp(was, tv_state) && tv_state[0])
+	if (strcmp(was, tv_state) && tv_state[0]) {
 		logmsg("the TV's power state is %s", tv_state);
+		if (was[0] && !strcmp(tv_state, "Active"))
+			watch_again = 1;
+	}
 	return 1;
 }
 
@@ -2004,7 +2014,7 @@ static int watch_wanted(const struct watch *w)
 	if (w->line == keyboard_line)
 		return opt_keyboard;
 	if (w->line == power_line)
-		return opt_power_on || opt_power_off;
+		return 1;
 	return opt_home_remote;
 }
 
@@ -2057,13 +2067,32 @@ static void watch_read(struct watch *w)
 			}
 			w->buf[w->len] = 0;
 			w->len = 0;
-			if (!w->line(w->buf) && w->complained++ < 5)
+			if (w->line(w->buf))
+				continue;
+			if (w->complained++ < 5)
 				logmsg("%s: %.200s", w->call, w->buf);
+			if (strstr(w->buf, "\"returnValue\":false")) {
+				watch_stop(w);  /* the service went away; ask again later */
+				return;
+			}
 		}
 	}
 	if (n < 0 && (errno == EAGAIN || errno == EINTR))
 		return;
 	watch_stop(w);
+}
+
+/* After the TV was off. */
+static void watch_renew(void)
+{
+	int i;
+
+	for (i = 0; i < N_WATCHES; i++) {
+		if (watches[i].line == power_line && !strcmp(tv_state, "Active"))
+			continue;       /* it just told */
+		watch_stop(&watches[i]);
+		watches[i].retry = now_ms() + 1000;
+	}
 }
 
 /* ------------------------------------------------------------------ TV power */
@@ -2084,6 +2113,15 @@ static void power_timers(int64_t now)
 		logmsg("the TV was suspended for %d s", slept);
 		luna("com.webos.service.tvpower/power/getPowerOnReason", "{}");
 		resumed_at = now;
+		watch_again = 1;
+		/* what is left of the adapters' connections may be dead without saying so */
+		for (int i = 0; i < MAX_PADS; i++) {
+			if (pads[i].usb < 0 && pads[i].evdev < 0)
+				continue;
+			pads[i].home_down = 0;
+			pads[i].home_since = 0;
+			pads[i].dead = 1;
+		}
 		if (power_on_at)
 			power_on_at = now;      /* before it goes back to sleep */
 		if (n_wakers && slept < 10 && ++short_sleeps == 3)
@@ -2187,6 +2225,12 @@ static int run(void)
 			pfd[1 + 3 * MAX_PADS + i] = (struct pollfd){ .fd = w->fd, .events = POLLIN };
 		}
 		power_timers(now);
+		if (watch_again) {
+			watch_again = 0;
+			watch_renew();
+			next_scan = 0;
+			timeout = 200;
+		}
 		if (power_release)
 			timeout = 50;
 		pfd[0] = (struct pollfd){ .fd = uev, .events = POLLIN };

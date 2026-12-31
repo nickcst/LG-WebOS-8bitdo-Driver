@@ -251,6 +251,11 @@ const check = (ok, what) => { console.log((ok ? 'ok    ' : 'FAIL  ') + what); if
   await key('ArrowRight');
   check(await waitOptions(/--swap-ab/), 'and still works if it stays open');
 
+  await row('Controller mode');
+  check(/X-input/.test(await focused()), 'shows the controller\u2019s mode');
+  tv.state = 'dinput';
+  check(await waitText('.focus em', 'D-input'), 'and when it changes');
+  await key('Enter'); await shot('mode'); await key('Enter');
   await row('Diagnostics'); await key('Enter');
   check(await waitText('.log', 'Log:'), 'diagnostics');
   await key('Enter');

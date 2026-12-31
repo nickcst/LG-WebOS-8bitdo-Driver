@@ -602,6 +602,17 @@ static void test_tv(const char *bin)
 	report(e, p_a, 20);
 	CHECK(WAIT(key(rcu, KEY_ENTER), 2000) && !key(fd, BTN_A), "unless it is the chosen Home");
 	report(e, none, 20);
+
+	/* the TV was off, and its services do not remember the driver */
+	tv_power("Active Standby");
+	ms(1500);
+	remove("/tmp/front");
+	tell("/tmp/front", "{\"appId\":\"com.example.game\",\"returnValue\":true}");
+	tv_power("Active");
+	ms(4000);
+	report(e, p_a, 20);
+	CHECK(WAIT(key(fd, BTN_A), 2000) && !key(rcu, KEY_ENTER), "asks again after the TV was off");
+	report(e, none, 20);
 	ms(200);
 	unplug(e);
 	kill(drv, SIGTERM);
@@ -892,6 +903,14 @@ int main(int argc, char **argv)
 	report(a, press, 20);
 	CHECK(WAIT(key(fd, BTN_A), 2000) && ax(fd, ABS_Z) == 200, "input works");
 	CHECK(looks_like(fd, "Microsoft X-Box 360 pad", 0x028e, 255), "--x360 looks like an Xbox 360 pad");
+	report(a, none, 20);
+	/* what the kernel does when the TV wakes up */
+	wr("/sys/bus/usb/drivers/usbfs/unbind", "1-1:1.0");
+	wr("/sys/bus/usb/drivers/xpad/bind", "1-1:1.0");
+	CHECK(WAIT(driver_of("usbfs"), 8000), "takes the adapter back from xpad");
+	ms(1500);
+	report(a, press, 20);
+	CHECK(WAIT(key(fd, BTN_A), 3000), "and it still works, as the same pad");
 	close(fd);
 	kill(drv, SIGTERM);
 	waitpid(drv, &st, 0);

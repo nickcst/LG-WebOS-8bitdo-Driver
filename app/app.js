@@ -126,8 +126,11 @@
     $('status').lastElementChild.textContent = text;
   }
 
+  var MODES = { xinput: 'X-input', dinput: 'D-input' }, modeRow;
+
   function showStatus() {
     var a = info.driver.adapters, ready, i;
+    if (modeRow) modeRow.draw();
     for (i = 0; i < a.length; i++)
       if (a[i].state === 'xinput' || a[i].state === 'dinput') ready = a[i];
     $('art').className = ready && info.driver.running ? '' : 'off';
@@ -316,6 +319,21 @@
     return it;
   }
 
+  /* X-input or D-input is chosen on the controller; nothing the TV could send changes it. */
+  function modeOf() {
+    var it = actionRow('Controller mode', 'D-input is needed for L4, R4 and paddles.', function () {
+      var now = adapterMode();
+      message(now ? 'The controller is in ' + MODES[now] + ' mode' : 'No controller is connected',
+        'The mode is chosen on the controller, not on the TV. Turn the controller off, then hold B while you turn it on for ' +
+        'D-input, or X for X-input (Xpad). Do this off the charging dock. Many controllers go back to X-input ' +
+        'the next time they are turned on.');
+    }), value = el('em');
+    it.el.insertBefore(value, it.el.lastElementChild);
+    it.draw = function () { value.textContent = MODES[adapterMode()] || 'Off'; };
+    it.draw();
+    return it;
+  }
+
   /* The name of a button on the emulated controller. */
   function targetName(t) {
     var own = LABELS[set.pad] || {};
@@ -360,6 +378,7 @@
     add(actionRow('Test controller', 'See every button, stick and trigger work, and try the rumble.', testController));
     add(actionRow('Button layout', set.maps.length ? set.maps.length + (set.maps.length === 1 ? ' button' : ' buttons') + ' changed' :
       'Change any button, L4, R4 and paddles too, or use one for TV volume.', function () { layout(0); }));
+    add(modeRow = modeOf());
     group('TV');
     add(pickRow('Controller turns the TV on', 'Needs Quick Start+. Try \u201cAlso asleep\u201d if On does not work; not every TV allows it.',
       [[false, 'Off'], ['on', 'On'], ['asleep', 'Also asleep']], getter('powerOn'), setter('powerOn')));
