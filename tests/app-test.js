@@ -13,7 +13,7 @@ const check = (ok, what) => { console.log((ok ? 'ok    ' : 'FAIL  ') + what); if
 
 (async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'app-test-')), dir = path.join(tmp, 'var/lib/webosbrew/8bitdo');
-  const tv = { commands: [], state: 'xinput', version: null, reply: null };
+  const tv = { commands: [], state: 'xinput', version: null, reply: null, pads: [] };
   fs.mkdirSync(dir, { recursive: true });
   fs.mkdirSync(shots, { recursive: true });
   fs.rmSync(EXTRA, { force: true });
@@ -32,6 +32,18 @@ const check = (ok, what) => { console.log((ok ? 'ok    ' : 'FAIL  ') + what); if
   await page.exposeFunction('tvExec', command => {
     tv.commands.push(command);
     if (tv.reply) return tv.reply;
+    const poll = /8bitdo-start test (\w+);/.exec(command);
+    if (poll) {                                 // waits for a change, like the driver
+      const pads = () => JSON.stringify(tv.pads), hash = s => String(s.split('').reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7));
+      return new Promise(resolve => {
+        const end = Date.now() + 1000;
+        (function look() {
+          if (hash(pads()) === poll[1] && Date.now() < end) return setTimeout(look, 10);
+          resolve({ returnValue: true, stdoutString: `{"key":"${hash(pads())}","pads":${pads()}}` });
+        })();
+      });
+    }
+    if (/8bitdo-start rumble/.test(command)) return { returnValue: true, stdoutString: '' };
     if (/listApps/.test(command)) return { returnValue: true, stdoutString: JSON.stringify({ returnValue: true, apps: [
       { id: 'com.example.tv', title: 'Zebra TV' }, { id: 'com.example.game', title: 'Arcade' }, { id: 'hidden', title: 'Hidden', visible: false }] }) };
     if (/\/install\.sh/.test(command)) { setUp(); return { returnValue: true, stdoutString: 'Installed' }; }
@@ -105,6 +117,38 @@ const check = (ok, what) => { console.log((ok ? 'ok    ' : 'FAIL  ') + what); if
   await row('Rumble'); await key('ArrowLeft', 'ArrowLeft');
   await row('Stick'); await key('ArrowRight', 'ArrowRight');
   check(await waitOptions(/--swap-ab --deadzone 10 --rumble 50/), 'swap, dead zone and rumble');
+
+  // the controller test, first with what the driver reports, then with the browser's own gamepad
+  const none = () => ({ rumble: true, buttons: Array(17).fill(0), axes: [0, 0, 0, 0] });
+  const press = async (b, axes) => { const p = none(); b.forEach(i => { p.buttons[i] = 100; }); if (axes) p.axes = axes; tv.pads = [p]; await page.waitForTimeout(350); };
+  await row('Test'); await key('Enter');
+  check(await waitText('.hint', 'No controller found'), 'test: says when no controller is there');
+  tv.pads = [none()];
+  check(await waitText('.hint', '0 of 17'), 'test: finds the controller');
+  await press([0, 12], [100, -50, 0, 0]);
+  check(await page.evaluate(() => document.querySelectorAll('.chip.on').length === 2 && document.querySelector('.test-art [data-b="0"]').classList.contains('on')) &&
+    (await text('.stick-test:first-child span')) === '100, -50', 'test: shows buttons and sticks');
+  await shot('test');
+  await page.keyboard.press('Escape'); await page.waitForTimeout(600);
+  check(await page.locator('.box.test').isVisible(), 'test: a key sent by the controller does not leave the test');
+  await press([]);
+  check((await text('.hint')).startsWith('2 of 17') && await page.locator('.chip.seen').count() === 2, 'test: remembers what was tested');
+  await press([6]);
+  check(tv.commands.some(c => /rumble 100 0;/.test(c)), 'test: LT rumbles');
+  await press([]); await page.waitForTimeout(900);
+  await key('ArrowRight'); await page.waitForTimeout(500);
+  await key('Enter'); await page.waitForTimeout(600);
+  check(tv.commands.some(c => /rumble 0 100;/.test(c)), 'test: the remote works the rumble buttons');
+  await key('Escape'); await page.waitForTimeout(600);
+  check(!(await page.locator('#dialog').isVisible()), 'test: Back on the remote leaves');
+  await key('Enter'); await waitText('.hint', '0 of 17');
+  await page.evaluate(() => { const b = Array.from({ length: 17 }, () => ({ pressed: false, value: 0 })); b[1] = { pressed: true, value: 1 };
+    window.pad = { mapping: 'standard', buttons: b, axes: [0, 0, 0, 0] }; });
+  await page.waitForTimeout(500);
+  check(await page.locator('.chip.on').count() === 1, 'test: works with the browser\'s gamepad');
+  await page.waitForTimeout(1500);
+  check(!(await page.locator('#dialog').isVisible()), 'test: holding B leaves');
+  await page.evaluate(() => { window.pad = null; });
 
   await row('Button layout'); await key('Enter');
   check(/^A\s+B$/.test(await focused()), 'the layout shows swapped buttons');

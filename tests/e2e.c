@@ -376,6 +376,22 @@ static pid_t start(const char *bin, const char *cmd, const char *opts)
 	return p;
 }
 
+/* Output of one driver command. */
+static const char *output(const char *bin, const char *args)
+{
+	static char b[2048];
+	char cmd[256];
+	FILE *f;
+
+	snprintf(cmd, sizeof cmd, "%s %s", bin, args);
+	memset(b, 0, sizeof b);
+	if ((f = popen(cmd, "r"))) {
+		fread(b, 1, sizeof b - 1, f);
+		pclose(f);
+	}
+	return b;
+}
+
 static int driver_of(const char *want)
 {
 	char b[256] = "";
@@ -419,6 +435,25 @@ int main(int argc, char **argv)
 	CHECK(ax(fd, ABS_RX) == -32768 && ax(fd, ABS_RY) == 32767, "right stick left/down");
 	CHECK(ax(fd, ABS_Z) == 802 && ax(fd, ABS_RZ) == 28, "triggers");
 	CHECK(!b->awake && !c->awake, "IDLE adapter and other vendors' pads left alone");
+
+	/* --- controller test */
+	report(a, press, 20);
+	CHECK(WAIT(key(fd, BTN_A), 2000), "A pressed for the test");
+	const char *out = output(argv[1], "test 0");
+	CHECK(strstr(out, "{\"rumble\":true,\"buttons\":[100,0,0,0,100,0,78,2,0,100,0,0,100,0,0,0,0],\"axes\":[100,-100,-100,100]}"),
+	      "test shows what is pressed: %s", out);
+	char again[64];
+	int64_t began = clock_ms();
+	snprintf(again, sizeof again, "test %.8s", strstr(out, "key\":\"") ? strstr(out, "key\":\"") + 6 : "");
+	output(argv[1], again);
+	CHECK(clock_ms() - began >= 2500, "test waits while nothing changes");
+	report(a, none, 20);
+	CHECK(WAIT(!key(fd, BTN_A), 2000), "released after the test");
+	a->n_rumble = 0;
+	CHECK(waitpid(start(argv[1], "rumble", "100 0"), &st, 0) > 0 && !WEXITSTATUS(st) &&
+	      WAIT(a->n_rumble >= 2, 1000) && a->rumble[0][0] == 0xff && !a->rumble[0][1] &&
+	      !a->rumble[1][0], "rumble test runs one motor and stops");
+	a->n_rumble = 0;
 
 	/* --- rumble */
 	struct ff_effect fx = { .type = FF_RUMBLE, .id = -1, .replay = { .length = 300 },
@@ -522,6 +557,8 @@ int main(int argc, char **argv)
 		report(a, left, 20);
 		CHECK(WAIT(key(fd, ids[i].west), 2000), "  left face button");
 		CHECK(key(fd, BTN_TL2) == (i < 3) && ax(fd, ABS_Z) == ids[i].tmax, "  left trigger");
+		if (i < 3)
+			CHECK(strstr(output(argv[1], "test 0"), "\"buttons\":[0,0,100,0,0,0,100,"), "  controller test");
 		if (i < 3)
 			CHECK(ax(fd, ABS_X) == ids[i].x && ax(fd, ABS_Y) == ids[i].y, "  stick (%d, %d)",
 			      ax(fd, ABS_X), ax(fd, ABS_Y));

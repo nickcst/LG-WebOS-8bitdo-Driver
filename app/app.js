@@ -354,6 +354,7 @@
     add(pickRow('Swap A and B', 'Also swaps X and Y, for a Nintendo-style layout.', [[false, 'Off'], [true, 'On']], getter('swap'), setter('swap')));
     add(pickRow('Rumble', 'How strongly the controller vibrates.', RUMBLE, getter('rumble'), setter('rumble')));
     add(pickRow('Stick dead zone', 'Raise this if a stick drifts by itself.', DEADZONE, getter('deadzone'), setter('deadzone')));
+    add(actionRow('Test controller', 'See every button, stick and trigger work, and try the rumble.', testController));
     add(actionRow('Button layout', set.maps.length ? set.maps.length + (set.maps.length === 1 ? ' button' : ' buttons') + ' changed' :
       'Change what any button does, also L4, R4 and paddles.', function () { layout(0); }));
     group('Driver');
@@ -588,6 +589,140 @@
     d.back = function () { layout(at); };
   }
 
+  /* ------------------------------------------------------------ controller test */
+
+  /* In the order of the Gamepad API, which the driver's "test" command shares. */
+  var TEST_ORDER = ['a', 'b', 'x', 'y', 'lb', 'rb', 'lt', 'rt', 'back', 'start', 'l3', 'r3', 'up', 'down', 'left', 'right', 'guide'];
+  var HOLD_B_MS = 1500;
+  /* Controller presses also arrive as remote-control keys, a little before or after their state. */
+  var KEY_DELAY = 400, KEY_WINDOW = 900;
+
+  function testController() {
+    var d, left, right, grid, hint, sticks, chips = [], seen = {}, count = 0, timer, key = '0',
+      active = 0, heldB = 0, rumbling = false, pulled = [false, false], live = null, lastPads = 0;
+    if (saveTimer || saving) { toast('Saving first'); setTimeout(function () { if (!dialog) testController(); }, 1500); return; }
+    d = openDialog('Test controller', 'Press every button, move both sticks, and pull LT or RT to feel the rumble.', true);
+    d.box.classList.add('test');
+    left = el('div', 'test-art');
+    left.innerHTML = Controller.svg(set.pad);
+    right = el('div');
+    grid = el('div', 'chips');
+    TEST_ORDER.forEach(function (b, i) {
+      chips[i] = el('div', 'chip');
+      chips[i].appendChild(el('i'));
+      chips[i].appendChild(el('span', '', targetName(b)));
+      grid.appendChild(chips[i]);
+    });
+    sticks = ['Left stick', 'Right stick'].map(function (name) {
+      var s = el('div', 'stick-test'), plot = el('div', 'plot'), dot = el('i'), text = el('span', '', '0, 0');
+      plot.appendChild(dot);
+      s.appendChild(plot);
+      s.appendChild(el('b', '', name));
+      s.appendChild(text);
+      return { el: s, dot: dot, text: text };
+    });
+    var pair = el('div', 'sticks');
+    sticks.forEach(function (s) { pair.appendChild(s.el); });
+    right.appendChild(grid);
+    var body = el('div', 'test-body'), lower = el('div');
+    lower.appendChild(left);
+    lower.appendChild(pair);
+    body.appendChild(lower);
+    body.appendChild(right);
+    d.box.appendChild(body);
+    hint = el('p', 'hint');
+    d.box.appendChild(hint);
+    buttons(d, [['Rumble left', function () { rumble(100, 0); }], ['Rumble right', function () { rumble(0, 100); }],
+      ['Rumble both', function () { rumble(100, 100); }], ['Done', closeDialog, true]]);
+    d.closed = function () { clearTimeout(timer); };
+
+    function say(text) {
+      hint.textContent = text || count + ' of ' + chips.length + ' tested. Press Guide last: it still does what you set. Leave with Back on the remote, or hold ' +
+        targetName('b') + '.';
+    }
+
+    function rumble(strong, weak) {
+      if (rumbling) return;
+      if (!set.rumble) { toast('Rumble is off'); return; }
+      rumbling = true;
+      driver('rumble ' + strong + ' ' + weak, function (err) {
+        rumbling = false;
+        if (err && dialog === d) toast(/not available/.test(err.text) ? 'No rumble in this mode' : 'Rumble failed');
+      });
+    }
+
+    /* buttons: 0..1, axes: -1..1 */
+    d.input = function (pad) {
+      var any = false;
+      live = pad;
+      Controller.update(left, pad);
+      chips.forEach(function (c, i) {
+        var b = pad && pad.buttons[i], v = b ? b.value || (b.pressed ? 1 : 0) : 0;
+        c.classList.toggle('on', v > 0.15);
+        c.firstChild.style.width = Math.round(v * 100) + '%';
+        if (v > 0.15) {
+          any = true;
+          if (!seen[i]) { seen[i] = true; count++; c.classList.add('seen'); say(); }
+        }
+        if (i === 6 || i === 7) {
+          if (v > 0.6 && !pulled[i - 6]) rumble(i === 6 ? 100 : 0, i === 6 ? 0 : 100);
+          pulled[i - 6] = v > 0.6 || (pulled[i - 6] && v > 0.3);
+        }
+      });
+      sticks.forEach(function (s, i) {
+        var x = pad ? pad.axes[i * 2] || 0 : 0, y = pad ? pad.axes[i * 2 + 1] || 0 : 0;
+        s.dot.style.transform = 'translate(' + (x * 62).toFixed(1) + 'px,' + (y * 62).toFixed(1) + 'px)';
+        s.text.textContent = Math.round(x * 100) + ', ' + Math.round(y * 100);
+        if (Math.abs(x) > 0.4 || Math.abs(y) > 0.4) any = true;       // sticks move the focus as well
+      });
+      if (any) active = Date.now();
+      if (pad && pad.buttons[1] && pad.buttons[1].pressed) {
+        heldB = heldB || Date.now();
+        if (Date.now() - heldB > HOLD_B_MS) closeDialog();
+      } else {
+        heldB = 0;
+      }
+    };
+    /* The driver reports only changes, so time has to pass here for a held button. */
+    d.tick = function () { if (live) d.input(live); };
+
+    d.key = function (e, handle) {
+      if (e.repeat && e.keyCode === 13) return;
+      setTimeout(function () {
+        if (dialog === d && Date.now() - active > KEY_WINDOW) handle();
+      }, KEY_DELAY);
+    };
+
+    (function poll() {
+      if (document.hidden) { timer = setTimeout(poll, 500); return; }
+      driver('test ' + key, function (err, out) {
+        var r = null, p;
+        if (dialog !== d) return;
+        try { r = JSON.parse(out); } catch (x) { /* reported below */ }
+        if (err || !r || !r.pads) {
+          say('The driver did not answer. ' + (err ? err.text : ''));
+          timer = setTimeout(poll, 1500);
+          return;
+        }
+        key = r.key;
+        p = r.pads.filter(function (q) { return q.buttons.some(Boolean); })[0] || r.pads[0];
+        if (!p) {
+          say('No controller found. Turn it on, and it shows up here.');
+          d.input(null);
+        } else {
+          if (!lastPads) say();
+          if (!d.browserPad) d.input({
+            buttons: p.buttons.map(function (v) { return { value: v / 100, pressed: v > 15 }; }),
+            axes: p.axes.map(function (v) { return v / 100; })
+          });
+        }
+        lastPads = r.pads.length;
+        timer = setTimeout(poll, r.pads.length ? 0 : 700);
+      });
+    })();
+    say('Looking for the controller');
+  }
+
   function diagnostics() {
     var d = openDialog('Diagnostics', '', true), log = el('div', 'log', 'Loading');
     d.box.appendChild(log);
@@ -625,10 +760,15 @@
   /* ------------------------------------------------------------ input */
 
   document.addEventListener('keydown', function (e) {
-    var k = e.keyCode, back = k === 461 || k === 27, d = dialog, it, i;
+    var k = e.keyCode, back = k === 461 || k === 27, d = dialog;
     if (k < 37 && k !== 13 && !back) return;
     if (!back && k !== 13 && k > 40) return;
     e.preventDefault();
+    if (d && d.key) d.key(e, function () { pressed(k, back, false); }); else pressed(k, back, e.repeat);
+  });
+
+  function pressed(k, back, repeat) {
+    var d = dialog, it, i;
     if (back) {
       if (d) { if (d.back) d.back(); else closeDialog(); return; }
       if (saveTimer) { clearTimeout(saveTimer); commit(); }     // do not lose the last change
@@ -638,7 +778,7 @@
     }
     if (d) {
       i = d.focus;
-      if (k === 13) { if (!e.repeat && d.items[i]) d.items[i].enter(); return; }
+      if (k === 13) { if (!repeat && d.items[i]) d.items[i].enter(); return; }
       if (d.scroll && (k === 38 || k === 40)) { d.scroll.scrollTop += k === 40 ? 160 : -160; return; }
       if (k === 37 && d.columns > 1 && i % d.columns) dialogFocus(i - 1);
       if (k === 39 && d.columns > 1 && (i + 1) % d.columns) dialogFocus(i + 1);
@@ -653,8 +793,8 @@
     if (k === 40) moveTo(focus + 1);
     if (k === 37 && it.left) it.left();
     if (k === 39 && it.right) it.right();
-    if (k === 13 && it.enter && !e.repeat) it.enter();
-  });
+    if (k === 13 && it.enter && !repeat) it.enter();
+  }
   $('panel').addEventListener('wheel', function (e) { scrollBy(e.deltaY > 0 ? 1 : -1); });
 
   function frame() {
@@ -662,6 +802,10 @@
     for (i = 0; i < list.length; i++)
       if (list[i] && list[i].mapping === 'standard' && !pad) pad = list[i];
     Controller.update($('art'), pad);
+    if (dialog && dialog.input) {
+      dialog.browserPad = !!pad;        // smoother than asking the driver, where the TV has it
+      if (pad) dialog.input(pad); else dialog.tick();
+    }
     if (!document.hidden) requestAnimationFrame(frame);
   }
 

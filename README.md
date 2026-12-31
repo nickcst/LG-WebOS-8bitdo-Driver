@@ -4,8 +4,8 @@ Makes 8BitDo controllers work through their 2.4 GHz USB adapter on a **rooted** 
 Written for a 55QNED85A6C.
 
 > **Status:** version 1.5.0 and its settings app are confirmed working on a 55QNED85A6C with an 8BitDo adapter
-> that shows up as `2dc8:301c` while idle. Other adapters and several players at once are only tested with
-> emulated adapters in a VM.
+> that shows up as `2dc8:301c` while idle. The controller test (new in 1.6.0), other adapters and several
+> players at once are only tested with emulated adapters so far.
 
 It is one small static program: no Python, libraries or kernel modules needed on the TV. Apps see
 each controller as an Xbox Series X|S controller, or another type you choose. Up to four adapters work at once.
@@ -58,6 +58,10 @@ sh install-app.sh root@<tv-ip>
 Then open **8BitDo Driver** on the TV. It needs webOS 25 or older: webOS 26 does not let apps use
 Homebrew Channel's root access. To remove the app, delete it like any other; the driver stays until
 you choose "Remove driver" in the app or run `uninstall.sh`.
+
+**Test controller** shows every button, trigger and stick as apps get them, and lets the controller rumble.
+
+![The controller test](docs/test.png)
 
 **L4, R4 and paddles:** in the button layout, choose the button and press it when asked. This works only
 if the controller sends the button to the TV, which many models do not do in X-input mode. The app

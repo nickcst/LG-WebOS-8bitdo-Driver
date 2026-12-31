@@ -1607,13 +1607,150 @@ static int status(void)
 	return 0;
 }
 
+/* ------------------------------------------------------------------ controller test */
+
+/* Open the virtual pads of the running driver. */
+static int open_pads(int *fds, int max)
+{
+	struct dirent **ents;
+	char path[PATH_MAX], phys[64];
+	int n = scandir("/sys/class/input", &ents, is_event, versionsort), i, fd, count = 0;
+
+	for (i = 0; i < n; free(ents[i++])) {
+		if (count == max)
+			continue;
+		snprintf(path, sizeof path, "/sys/class/input/%s", ents[i]->d_name);
+		dev_t dev = sysdev(path);
+		snprintf(path, sizeof path, "/dev/input/%s", ents[i]->d_name);
+		fd = open_node(path, dev, ents[i]->d_name, O_RDWR | O_NONBLOCK);
+		if (fd < 0)
+			continue;
+		memset(phys, 0, sizeof phys);
+		if (ioctl(fd, EVIOCGPHYS(sizeof phys - 1), phys) < 0 || strcmp(phys, "8bitdo-driver/input0"))
+			close(fd);
+		else
+			fds[count++] = fd;
+	}
+	if (n >= 0)
+		free(ents);
+	return count;
+}
+
+static int has_rumble(int fd)
+{
+	uint8_t ff[FF_CNT / 8 + 1] = { 0 };
+
+	return ioctl(fd, EVIOCGBIT(EV_FF, sizeof ff), ff) >= 0 && BIT(ff, FF_RUMBLE);
+}
+
+/* An axis in percent: -100..100 for sticks and D-pad, 0..100 for triggers. */
+static int percent(int fd, int a)
+{
+	struct input_absinfo i;
+	double mid, half;
+
+	if (ioctl(fd, EVIOCGABS(AXES[a - A_X]), &i) || i.maximum <= i.minimum)
+		return 0;
+	if (a == A_Z || a == A_RZ)
+		return i.value * 100 / i.maximum;
+	mid = (i.maximum + (double)i.minimum + 1) / 2;       /* 0..255 rests at 128 */
+	half = i.value > mid ? i.maximum - mid : mid - i.minimum;
+	return a >= A_HX ? i.value * 100 : (int)((i.value - mid) * 100 / half);
+}
+
+/* What apps get from one pad, with buttons in the order of the web's Gamepad API. */
+static int describe_pad(int fd, char *b, size_t len)
+{
+	static const int order[] = { K_A, K_B, K_X, K_Y, K_TL, K_TR, A_Z, A_RZ, K_SELECT, K_START,
+				     K_THUMBL, K_THUMBR, -1, -2, -3, -4, K_MODE };
+	uint8_t keys[KEY_CNT / 8 + 1] = { 0 };
+	struct input_id id = { 0 };
+	int i, v, n;
+
+	ioctl(fd, EVIOCGID, &id);
+	for (i = 0; i < N_IDENTITIES; i++)
+		if (IDENTITIES[i].product == id.product)
+			identity = &IDENTITIES[i];
+	ioctl(fd, EVIOCGKEY(sizeof keys), keys);
+	n = snprintf(b, len, "{\"rumble\":%s,\"buttons\":[", has_rumble(fd) ? "true" : "false");
+	for (i = 0; i < (int)(sizeof order / sizeof *order); i++) {
+		int k = order[i];
+		if (k < 0)
+			v = percent(fd, k >= -2 ? A_HY : A_HX) == (k % 2 ? -100 : 100) ? 100 : 0;
+		else if (k < A_X)
+			v = BIT(keys, key_code(k)) * 100;
+		else if (identity->trigger_max)
+			v = percent(fd, k);
+		else
+			v = BIT(keys, k == A_Z ? BTN_TL2 : BTN_TR2) * 100;
+		n += snprintf(b + n, len - n, "%s%d", i ? "," : "", v);
+	}
+	return n + snprintf(b + n, len - n, "],\"axes\":[%d,%d,%d,%d]}", percent(fd, A_X), percent(fd, A_Y),
+			    percent(fd, A_RX), percent(fd, A_RY));
+}
+
+/* Print the state of the pads as JSON as soon as it is not the one with this key, or after a few
+ * seconds. Called over and over, that shows input live. */
+static int test_input(const char *key)
+{
+	int fds[MAX_PADS], count = open_pads(fds, MAX_PADS), i, n;
+	int64_t end = now_ms() + 3000;
+	char b[4096], now[16];
+
+	for (;;) {
+		uint32_t hash = 2166136261u;
+
+		for (i = n = 0; i < count; i++) {
+			if (i)
+				b[n++] = ',';
+			n += describe_pad(fds[i], b + n, sizeof b - n);
+		}
+		b[n] = 0;
+		for (i = 0; i < n; i++)
+			hash = (hash ^ (uint8_t)b[i]) * 16777619u;
+		snprintf(now, sizeof now, "%08x", hash);
+		if (strcmp(now, key) || now_ms() >= end)
+			break;
+		usleep(10000);
+	}
+	printf("{\"key\":\"%s\",\"pads\":[%s]}\n", now, b);
+	return 0;
+}
+
+/* Let every pad rumble, the way an app does. */
+static int test_rumble(int strong, int weak)
+{
+	struct ff_effect fx = { .type = FF_RUMBLE, .replay = { .length = 600 },
+		.u.rumble = { .strong_magnitude = strong * 65535 / 100, .weak_magnitude = weak * 65535 / 100 } };
+	int fds[MAX_PADS], count = open_pads(fds, MAX_PADS), i, played = 0;
+
+	for (i = 0; i < count; i++) {
+		struct input_event play = { .type = EV_FF, .value = 1 };
+
+		fx.id = -1;
+		if (!has_rumble(fds[i]) || ioctl(fds[i], EVIOCSFF, &fx))
+			continue;
+		play.code = fx.id;
+		played += write(fds[i], &play, sizeof play) == sizeof play;
+	}
+	if (!played) {
+		fputs(count ? "rumble is not available\n" : "no controller connected\n", stderr);
+		return 1;
+	}
+	usleep(650000);                 /* closing the pads would stop it */
+	return 0;
+}
+
 static void usage(void)
 {
-	fputs("usage: 8bitdo-driver [run|probe|status|check] [options]\n"
+	fputs("usage: 8bitdo-driver [run|probe|status|check|test|rumble] [options]\n"
 	      "  run               run the driver in the foreground (default)\n"
 	      "  probe             show what the TV sees, change nothing\n"
 	      "  status            the same in brief, as JSON\n"
 	      "  check             only check that the options are valid\n"
+	      "  test KEY          print what apps get from the controllers, as JSON, once it is not the\n"
+	      "                    state with this key any more\n"
+	      "  rumble STRONG WEAK   let the controllers rumble (0-100 for each motor)\n"
 	      "  --pad TYPE        controller to appear as: series (default), 360, dualsense, ds4, switch\n"
 	      "  --swap-ab         swap A with B and X with Y, except buttons set with --map\n"
 	      "  --deadzone N      ignore the inner N percent of the sticks (0-50)\n"
@@ -1710,8 +1847,13 @@ static int set_guide(struct guide *g, const char *s)
 int main(int argc, char **argv)
 {
 	enum { RUN, PROBE, STATUS, CHECK } cmd = RUN;
-	int i;
+	int i, strong, weak;
 
+	if (argc == 3 && !strcmp(argv[1], "test"))
+		return test_input(argv[2]);
+	if (argc == 4 && !strcmp(argv[1], "rumble") && number(argv[2], 0, 100, &strong) &&
+	    number(argv[3], 0, 100, &weak))
+		return test_rumble(strong, weak);
 	for (i = 1; i < argc; i++) {
 		const char *a = argv[i];
 		if (!strcmp(a, "run")) {
