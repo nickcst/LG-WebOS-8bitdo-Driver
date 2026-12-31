@@ -365,6 +365,8 @@
       [[false, 'Off'], ['on', 'On'], ['asleep', 'Also asleep']], getter('powerOn'), setter('powerOn')));
     add(pickRow('Controller turns the TV off', 'When you hold its Home button to turn it off, not when it goes to sleep.',
       [[false, 'Off'], [true, 'On']], getter('powerOff'), setter('powerOff')));
+    add(pickRow('Remote control on Home', 'On the Home screen the controller acts like the TV remote, which always works there.',
+      [[false, 'Off'], [true, 'On']], getter('homeRemote'), setter('homeRemote')));
     group('Driver');
     add(actionRow('Diagnostics', 'What the TV sees, and the driver\u2019s log.', diagnostics));
     add(actionRow('Restart driver', 'Try this if the controller stops responding.', restart));

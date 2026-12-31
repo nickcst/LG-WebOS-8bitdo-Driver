@@ -486,6 +486,14 @@ static void tv_power(const char *state)
 	fclose(f);
 }
 
+static void tell(const char *file, const char *line)
+{
+	FILE *f = fopen(file, "a");
+
+	fprintf(f, "%s\n", line);
+	fclose(f);
+}
+
 /* Volume buttons, and the TV following the controller. rcu is the TV's remote control device. */
 static void test_tv(const char *bin)
 {
@@ -567,6 +575,48 @@ static void test_tv(const char *bin)
 	tv_power("Active");
 	ms(5500);
 	CHECK(!count(rcu, KEY_POWER, 1), "without the power key, which would turn it off");
+
+	/* the Home screen, LG's and one's own */
+	static const uint8_t p_a[20] = { 0, 20, 0, 0x10 };
+	WAIT(npads() == 1, 3000);
+	close(fd);
+	fd = open_pad(0);
+	tell("/tmp/front", "{\"subscribed\":true,\"appId\":\"com.example.game\",\"returnValue\":true,\"windowId\":\"\"}");
+	ms(1500);
+	report(e, p_a, 20);
+	CHECK(WAIT(key(fd, BTN_A), 2000) && !key(rcu, KEY_ENTER), "a controller in an app");
+	tell("/tmp/front", "{\"appId\":\"com.webos.app.home\",\"returnValue\":true}");
+	CHECK(WAIT(!key(fd, BTN_A), 5000) && !key(rcu, KEY_ENTER), "Home opens: the held A does nothing there");
+	report(e, none, 20);
+	ms(100);
+	report(e, p_a, 20);
+	CHECK(WAIT(key(rcu, KEY_ENTER), 2000) && !key(fd, BTN_A), "A is OK on Home");
+	report(e, none, 20);
+	tell("/tmp/front", "{\"appId\":\"com.example.home\",\"returnValue\":true}");
+	ms(1500);
+	report(e, p_a, 20);
+	CHECK(WAIT(key(fd, BTN_A), 2000) && !key(rcu, KEY_ENTER), "any other app gets the controller");
+	report(e, none, 20);
+	tell("/tmp/home", "{\"settings\":{\"defaultApps\":{\"browser\":\"x\",\"home\":\"com.example.home\"}},\"returnValue\":true}");
+	ms(1500);
+	report(e, p_a, 20);
+	CHECK(WAIT(key(rcu, KEY_ENTER), 2000) && !key(fd, BTN_A), "unless it is the chosen Home");
+	report(e, none, 20);
+	ms(200);
+	unplug(e);
+	kill(drv, SIGTERM);
+	waitpid(drv, &st, 0);
+
+	remove("/tmp/luna");
+	drv = start(bin, "run", "--no-home-remote");
+	e = plug(3, 0x2dc8, 0x310b, "8BitDo Ultimate 2 Wireless", 0, 0x81, 0x02);
+	CHECK(WAIT(npads() == 1 && e->awake, 6000), "without the remote on Home");
+	close(fd);
+	fd = open_pad(0);
+	ms(1500);
+	report(e, p_a, 20);
+	CHECK(WAIT(key(fd, BTN_A), 2000) && !key(rcu, KEY_ENTER), "Home gets the controller");
+	close(fd);
 	unplug(e);
 	kill(drv, SIGTERM);
 	waitpid(drv, &st, 0);

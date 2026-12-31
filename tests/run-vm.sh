@@ -36,6 +36,8 @@ mkdir -p $R/usr/bin
 cat > $R/usr/bin/luna-send <<'LUNA'
 #!/bin/sh
 case "$*" in *registerRemoteKeyboard*) touch /tmp/ime; exec tail -n 1 -f /tmp/ime ;;
+*getForegroundAppInfo*) touch /tmp/front; exec tail -n 1 -f /tmp/front ;;
+*defaultApps*) touch /tmp/home; exec tail -n 1 -f /tmp/home ;;
 *getPowerState*) touch /tmp/power; exec tail -n 1 -f /tmp/power ;; esac
 echo "$*" >> /tmp/luna
 case "$*" in

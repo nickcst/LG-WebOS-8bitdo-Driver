@@ -84,6 +84,7 @@ struct guide {
 static struct guide opt_guide, opt_guide_hold;
 static int opt_rumble = 100;    /* strength in percent, 0 = not offered to apps */
 static int opt_keyboard = 1;    /* act as the TV remote while the on-screen keyboard is open */
+static int opt_home_remote = 1; /* and while the Home screen is in front */
 static int opt_power_on, opt_power_off;        /* the TV follows the controller */
 static int opt_usb_wake;        /* the adapter may end the TV's sleep */
 static int opt_deadzone;        /* percent of the stick's travel */
@@ -738,7 +739,8 @@ static void dead_zone(int *x, int *y)
 #undef CLAMP16
 }
 
-/* ---- TV remote. LG's on-screen keyboard ignores controllers, so while it is open the D-pad or
+/* ---- TV remote. LG's on-screen keyboard ignores controllers, and its Home screen sometimes stops
+ * answering them after an app was used, so while one of these is open the D-pad or
  * left stick, A and B act as the remote's arrows, OK and Back. They are written to the TV's own
  * remote control device: a new keyboard device could make the TV hide its on-screen one. */
 enum { RC_UP, RC_DOWN, RC_LEFT, RC_RIGHT, RC_OK, RC_BACK, RC_VOLUP, RC_VOLDOWN, RC_MUTE, RC_POWER, N_REMOTE };
@@ -746,7 +748,7 @@ enum { RC_UP, RC_DOWN, RC_LEFT, RC_RIGHT, RC_OK, RC_BACK, RC_VOLUP, RC_VOLDOWN, 
 static const uint16_t REMOTE_KEYS[N_REMOTE] = { KEY_UP, KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_ENTER, 412,
 	KEY_VOLUMEUP, KEY_VOLUMEDOWN, KEY_MUTE, KEY_POWER };
 #define RC_REPEATS (RC_ARROWS | 1u << RC_VOLUP | 1u << RC_VOLDOWN)
-static int keyboard_open, remote_fd = -1, remote_repeats;
+static int keyboard_open, home_open, remote_fd = -1, remote_repeats;
 
 static int remote_open(void)
 {
@@ -850,7 +852,7 @@ static void remote_update(struct pad *p, int *out)
 	if (toggle && !p->toggle_held)
 		p->remote_toggled ^= 1;
 	p->toggle_held = toggle;
-	on = keyboard_open ^ p->remote_toggled;
+	on = (keyboard_open || home_open) ^ p->remote_toggled;
 	if (!on && !p->remote && !p->remote_sent) {
 		keys = 0;
 	} else {
@@ -1898,14 +1900,15 @@ static void reload(void);
 
 /* ------------------------------------------------------------------ what the TV reports */
 
-static void set_keyboard(int open)
+/* state is keyboard_open or home_open */
+static void set_open(int *state, int open, const char *what)
 {
 	int i;
 
-	if (open == keyboard_open)
+	if (open == *state)
 		return;
-	keyboard_open = open;
-	logmsg("the TV's keyboard is %s", open ? "open" : "closed");
+	*state = open;
+	logmsg("the TV's %s is %s", what, open ? "open" : "closed");
 	for (i = 0; i < MAX_PADS; i++) {
 		pads[i].remote_toggled = 0;
 		if (pads[i].ufd >= 0)
@@ -1920,7 +1923,38 @@ static int keyboard_line(const char *s)
 
 	if (s && !f)
 		return 0;
-	set_keyboard(f && !strncmp(f + 8, "true", 4));
+	set_open(&keyboard_open, f && !strncmp(f + 8, "true", 4), "keyboard");
+	return 1;
+}
+
+static char front_app[128], home_app[128];      /* home_app: the one chosen instead of LG's */
+
+static void home_update(void)
+{
+	set_open(&home_open, front_app[0] && (!strcmp(front_app, home_app) ||
+		 !strcmp(front_app, "com.webos.app.home")), "Home screen");
+}
+
+/* "appId":"the app in front" */
+static int front_line(const char *s)
+{
+	const char *f = s ? strstr(s, "\"appId\":\"") : NULL;
+
+	front_app[0] = 0;
+	if (f)
+		sscanf(f + 9, "%127[^\"]", front_app);
+	home_update();
+	return !s || f;
+}
+
+/* "defaultApps":{"home":"the app that is Home",...} */
+static int home_line(const char *s)
+{
+	const char *f = s ? strstr(s, "\"defaultApps\":") : NULL;
+
+	if (f && (f = strstr(f, "\"home\":\"")))
+		sscanf(f + 8, "%127[^\"]", home_app);
+	home_update();
 	return 1;
 }
 
@@ -1944,7 +1978,7 @@ static int power_line(const char *s)
 }
 
 static struct watch {
-	const char *call;
+	const char *call, *args;
 	int (*line)(const char *s);
 	int fd;
 	pid_t pid;
@@ -1953,10 +1987,26 @@ static struct watch {
 	int complained;
 	char buf[4096];
 } watches[] = {
-	{ .call = "com.webos.service.ime/registerRemoteKeyboard", .line = keyboard_line, .fd = -1 },
-	{ .call = "com.webos.service.tvpower/power/getPowerState", .line = power_line, .fd = -1 },
+	{ .call = "com.webos.service.ime/registerRemoteKeyboard", .args = "{\"subscribe\":true}",
+	  .line = keyboard_line, .fd = -1 },
+	{ .call = "com.webos.applicationManager/getForegroundAppInfo", .args = "{\"subscribe\":true}",
+	  .line = front_line, .fd = -1 },
+	{ .call = "com.webos.settingsservice/getSystemSettings",
+	  .args = "{\"category\":\"general\",\"keys\":[\"defaultApps\"],\"subscribe\":true}",
+	  .line = home_line, .fd = -1 },
+	{ .call = "com.webos.service.tvpower/power/getPowerState", .args = "{\"subscribe\":true}",
+	  .line = power_line, .fd = -1 },
 };
-#define N_WATCHES 2
+#define N_WATCHES 4
+
+static int watch_wanted(const struct watch *w)
+{
+	if (w->line == keyboard_line)
+		return opt_keyboard;
+	if (w->line == power_line)
+		return opt_power_on || opt_power_off;
+	return opt_home_remote;
+}
 
 static void watch_stop(struct watch *w)
 {
@@ -1985,7 +2035,7 @@ static void watch_start(struct watch *w)
 		signal(SIGCHLD, SIG_DFL);
 		signal(SIGPIPE, SIG_DFL);
 		execl("/bin/sh", "sh", "-c", "PATH=$PATH:/usr/bin:/usr/sbin:/bin\n"
-		      "exec luna-send -i luna://$1 '{\"subscribe\":true}'", "watch", w->call, (char *)NULL);
+		      "exec luna-send -i \"luna://$1\" \"$2\"", "watch", w->call, w->args, (char *)NULL);
 		_exit(127);
 	}
 	fcntl(w->fd, F_SETFD, FD_CLOEXEC);
@@ -2001,7 +2051,7 @@ static void watch_read(struct watch *w)
 	while ((n = read(w->fd, b, sizeof b)) > 0) {
 		for (i = 0; i < n; i++) {
 			if (b[i] != '\n') {
-				if (b[i] != ' ' && b[i] != '\r' && w->len < sizeof w->buf - 1)
+				if (b[i] != ' ' && b[i] != '\r' && b[i] != '\\' && w->len < sizeof w->buf - 1)
 					w->buf[w->len++] = b[i];
 				continue;
 			}
@@ -2130,7 +2180,7 @@ static int run(void)
 		}
 		for (i = 0; i < N_WATCHES; i++) {
 			struct watch *w = &watches[i];
-			if (i ? !opt_power_on && !opt_power_off : !opt_keyboard)
+			if (!watch_wanted(w))
 				watch_stop(w);
 			else if (w->fd < 0 && now >= w->retry)
 				watch_start(w);
@@ -2554,6 +2604,7 @@ static void usage(void)
 	      "  --usb-wake        the same, and let the adapter wake a TV that is fully asleep\n"
 	      "  --power-off       turning the controller off by holding Home turns the TV off\n"
 	      "  --no-keyboard     do not act as the TV remote while the on-screen keyboard is open\n"
+	      "  --no-home-remote  nor while the Home screen is open\n"
 	      "  --no-dinput       leave adapters in D-input mode alone\n"
 	      "  --version\n", stderr);
 }
@@ -2647,7 +2698,7 @@ static int parse_options(int argc, char **argv)
 
 	verbose = opt_all = opt_swap = opt_deadzone = n_extra_ids = n_maps = 0;
 	remapped = 0;
-	opt_dinput = opt_keyboard = 1;
+	opt_dinput = opt_keyboard = opt_home_remote = 1;
 	opt_power_on = opt_power_off = opt_usb_wake = 0;
 	opt_rumble = 100;
 	opt_guide.kind = opt_guide_hold.kind = GUIDE_PASS;
@@ -2688,6 +2739,8 @@ static int parse_options(int argc, char **argv)
 			opt_power_off = 1;
 		} else if (!strcmp(a, "--no-keyboard")) {
 			opt_keyboard = 0;
+		} else if (!strcmp(a, "--no-home-remote")) {
+			opt_home_remote = 0;
 		} else if (!strcmp(a, "--id") && i + 1 < argc && n_extra_ids < MAX_EXTRA_IDS &&
 			   sscanf(argv[i + 1], "%4x:%4x", &extra_ids[n_extra_ids].vid,
 				  &extra_ids[n_extra_ids].pid) == 2) {
