@@ -85,7 +85,7 @@ static int opt_rumble = 100;    /* strength in percent, 0 = not offered to apps 
 static int opt_deadzone;        /* percent of the stick's travel */
 static struct { unsigned vid, pid; } extra_ids[MAX_EXTRA_IDS];
 static int n_extra_ids;
-static volatile sig_atomic_t stopping;
+static volatile sig_atomic_t stopping, reloading;
 
 /* ------------------------------------------------------------------ helpers */
 
@@ -394,6 +394,7 @@ struct pad {
 	int tries, seen, dead;
 	int64_t last_wake, last_report, in_retry;
 	uint8_t motor[2];       /* last strong/weak sent */
+	unsigned rumbled, rumble_failed;        /* packets, for the log */
 	int guide_held;          /* Guide button is down, since guide_since */
 	int guide_long;          /* and that was long enough for the long press action */
 	int64_t guide_since;
@@ -837,8 +838,9 @@ static void xinput_reap(struct pad *p)
 			return;
 		}
 		if (x->kind == XF_OUT) {
-			if (u->status && verbose)
-				logmsg("player %d: output step failed: %s", p->player, strerror(-u->status));
+			if (u->status && (verbose || (x->buf[1] == 8 && !p->rumble_failed++)))
+				logmsg("player %d: %s failed: %s", p->player, x->buf[1] == 8 ? "rumble" :
+				       "output step", strerror(-u->status));
 			continue;
 		}
 		if (u->status == 0) {
@@ -878,6 +880,8 @@ static void xinput_motors(struct pad *p, int64_t now)
 	if (p->out.busy || p->step >= 0 || p->dead || !memcmp(want, p->motor, 2))
 		return;
 	uint8_t pkt[8] = { 0, 8, 0, want[0], want[1], 0, 0, 0 };
+	if (!p->rumbled++)
+		logmsg("player %d: first rumble, motors %d and %d", p->player, want[0], want[1]);
 	if (!submit_out(p, pkt, sizeof pkt))
 		memcpy(p->motor, want, 2);
 }
@@ -1137,6 +1141,18 @@ static int dinput_attach(struct pad *p, int fd, const char *evname)
 
 /* ------------------------------------------------------------------ rumble requests */
 
+/* Fetch or answer an effect upload. Until 2019 (5.1) 64-bit kernels knew these requests only by their
+ * 64-bit number, even from a 32-bit program, whose smaller struct they expect nevertheless. */
+static int ff_upload_ioctl(int fd, unsigned long req, struct uinput_ff_upload *up)
+{
+	enum { SIZE_64 = 104 };
+	int ret = ioctl(fd, req, up);
+
+	if (ret && errno == EINVAL && sizeof *up != SIZE_64)
+		ret = ioctl(fd, (req & ~(0x3fffUL << 16)) | (unsigned long)SIZE_64 << 16, up);
+	return ret;
+}
+
 static void pad_requests(struct pad *p)
 {
 	struct event ev;
@@ -1144,8 +1160,10 @@ static void pad_requests(struct pad *p)
 	while (read(p->ufd, &ev, sizeof ev) == sizeof ev) {
 		if (ev.type == EV_UINPUT && ev.code == UI_FF_UPLOAD) {
 			struct uinput_ff_upload up = { .request_id = ev.value };
-			if (ioctl(p->ufd, UI_BEGIN_FF_UPLOAD, &up))
+			if (ff_upload_ioctl(p->ufd, UI_BEGIN_FF_UPLOAD, &up)) {
+				logmsg("player %d: rumble request: %s", p->player, strerror(errno));
 				continue;
+			}
 			up.retval = -EINVAL;
 			if (up.effect.type == FF_RUMBLE && up.effect.id >= 0 && up.effect.id < MAX_EFFECTS) {
 				struct effect *f = &p->fx[up.effect.id];
@@ -1155,7 +1173,7 @@ static void pad_requests(struct pad *p)
 				f->used = 1;
 				up.retval = 0;
 			}
-			ioctl(p->ufd, UI_END_FF_UPLOAD, &up);
+			ff_upload_ioctl(p->ufd, UI_END_FF_UPLOAD, &up);
 		} else if (ev.type == EV_UINPUT && ev.code == UI_FF_ERASE) {
 			struct uinput_ff_erase er = { .request_id = ev.value };
 			if (ioctl(p->ufd, UI_BEGIN_FF_ERASE, &er))
@@ -1357,9 +1375,13 @@ static int open_uevents(void)
 
 static void on_signal(int sig)
 {
-	(void)sig;
-	stopping = 1;
+	if (sig == SIGHUP)
+		reloading = 1;
+	else
+		stopping = 1;
 }
+
+static void reload(void);
 
 static int run(void)
 {
@@ -1368,7 +1390,10 @@ static int run(void)
 	char junk[4096];
 
 	lock = open("/tmp/8bitdo-driver.lock", O_CREAT | O_RDWR | O_CLOEXEC, 0600);
-	if (lock >= 0 && flock(lock, LOCK_EX | LOCK_NB)) {
+	/* "status" holds the lock for a moment, and an old driver may still be on its way out */
+	for (i = 0; lock >= 0 && flock(lock, LOCK_EX | LOCK_NB) && i < 20; i++)
+		usleep(100000);
+	if (i == 20) {
 		logmsg("already running");
 		return 1;
 	}
@@ -1378,7 +1403,7 @@ static int run(void)
 	}
 	signal(SIGTERM, on_signal);
 	signal(SIGINT, on_signal);
-	signal(SIGHUP, SIG_IGN);
+	signal(SIGHUP, on_signal);
 	signal(SIGPIPE, SIG_IGN);
 	signal(SIGCHLD, SIG_IGN);       /* reap open_app() children automatically */
 	uev = open_uevents();
@@ -1389,6 +1414,11 @@ static int run(void)
 		int64_t now = now_ms();
 		int timeout = SCAN_MS, n;
 
+		if (reloading) {
+			reloading = 0;
+			reload();
+			next_scan = 0;
+		}
 		if (now >= next_scan) {
 			scan();
 			next_scan = now_ms() + SCAN_MS;
@@ -1658,6 +1688,12 @@ static int percent(int fd, int a)
 	return a >= A_HX ? i.value * 100 : (int)((i.value - mid) * 100 / half);
 }
 
+/* Steps of 5, so that a stick's noise does not count as a change. */
+static int steady(int v)
+{
+	return (v + (v < 0 ? -2 : 2)) / 5 * 5;
+}
+
 /* What apps get from one pad, with buttons in the order of the web's Gamepad API. */
 static int describe_pad(int fd, char *b, size_t len)
 {
@@ -1685,8 +1721,8 @@ static int describe_pad(int fd, char *b, size_t len)
 			v = BIT(keys, k == A_Z ? BTN_TL2 : BTN_TR2) * 100;
 		n += snprintf(b + n, len - n, "%s%d", i ? "," : "", v);
 	}
-	return n + snprintf(b + n, len - n, "],\"axes\":[%d,%d,%d,%d]}", percent(fd, A_X), percent(fd, A_Y),
-			    percent(fd, A_RX), percent(fd, A_RY));
+	return n + snprintf(b + n, len - n, "],\"axes\":[%d,%d,%d,%d]}", steady(percent(fd, A_X)), steady(percent(fd, A_Y)),
+			    steady(percent(fd, A_RX)), steady(percent(fd, A_RY)));
 }
 
 /* Print the state of the pads as JSON as soon as it is not the one with this key, or after a few
@@ -1722,22 +1758,33 @@ static int test_rumble(int strong, int weak)
 {
 	struct ff_effect fx = { .type = FF_RUMBLE, .replay = { .length = 600 },
 		.u.rumble = { .strong_magnitude = strong * 65535 / 100, .weak_magnitude = weak * 65535 / 100 } };
-	int fds[MAX_PADS], count = open_pads(fds, MAX_PADS), i, played = 0;
+	int fds[MAX_PADS], ids[MAX_PADS], count = open_pads(fds, MAX_PADS), i, played = 0;
 
 	for (i = 0; i < count; i++) {
 		struct input_event play = { .type = EV_FF, .value = 1 };
 
-		fx.id = -1;
-		if (!has_rumble(fds[i]) || ioctl(fds[i], EVIOCSFF, &fx))
+		ids[i] = fx.id = -1;
+		if (!has_rumble(fds[i])) {
+			fputs("rumble is not available\n", stderr);
 			continue;
+		}
+		if (ioctl(fds[i], EVIOCSFF, &fx)) {
+			fprintf(stderr, "rumble effect: %s\n", strerror(errno));
+			continue;
+		}
+		ids[i] = fx.id;
 		play.code = fx.id;
 		played += write(fds[i], &play, sizeof play) == sizeof play;
 	}
 	if (!played) {
-		fputs(count ? "rumble is not available\n" : "no controller connected\n", stderr);
+		if (!count)
+			fputs("no controller connected\n", stderr);
 		return 1;
 	}
-	usleep(650000);                 /* closing the pads would stop it */
+	usleep(650000);
+	for (i = 0; i < count; i++)     /* uinput pads do not free them when they are closed */
+		if (ids[i] >= 0)
+			ioctl(fds[i], EVIOCRMFF, ids[i]);
 	return 0;
 }
 
@@ -1844,27 +1891,20 @@ static int set_guide(struct guide *g, const char *s)
 	return 1;
 }
 
-int main(int argc, char **argv)
+/* Set the options from scratch. Returns 0 if one is wrong. */
+static int parse_options(int argc, char **argv)
 {
-	enum { RUN, PROBE, STATUS, CHECK } cmd = RUN;
-	int i, strong, weak;
+	int i;
 
-	if (argc == 3 && !strcmp(argv[1], "test"))
-		return test_input(argv[2]);
-	if (argc == 4 && !strcmp(argv[1], "rumble") && number(argv[2], 0, 100, &strong) &&
-	    number(argv[3], 0, 100, &weak))
-		return test_rumble(strong, weak);
-	for (i = 1; i < argc; i++) {
+	verbose = opt_all = opt_swap = opt_deadzone = n_extra_ids = n_maps = 0;
+	remapped = 0;
+	opt_dinput = 1;
+	opt_rumble = 100;
+	opt_guide.kind = opt_guide_hold.kind = GUIDE_PASS;
+	identity = IDENTITIES;
+	for (i = 0; i < argc; i++) {
 		const char *a = argv[i];
-		if (!strcmp(a, "run")) {
-			cmd = RUN;
-		} else if (!strcmp(a, "probe")) {
-			cmd = PROBE;
-		} else if (!strcmp(a, "status")) {
-			cmd = STATUS;
-		} else if (!strcmp(a, "check")) {
-			cmd = CHECK;
-		} else if (!strcmp(a, "--pad") && i + 1 < argc && set_identity(argv[i + 1])) {
+		if (!strcmp(a, "--pad") && i + 1 < argc && set_identity(argv[i + 1])) {
 			i++;
 		} else if (!strcmp(a, "--deadzone") && i + 1 < argc && number(argv[i + 1], 0, 50, &opt_deadzone)) {
 			i++;
@@ -1890,18 +1930,90 @@ int main(int argc, char **argv)
 			opt_rumble = 0;
 		} else if (!strcmp(a, "--no-dinput")) {
 			opt_dinput = 0;
-		} else if (!strcmp(a, "--version")) {
-			puts(VERSION);
-			return 0;
 		} else if (!strcmp(a, "--id") && i + 1 < argc && n_extra_ids < MAX_EXTRA_IDS &&
 			   sscanf(argv[i + 1], "%4x:%4x", &extra_ids[n_extra_ids].vid,
 				  &extra_ids[n_extra_ids].pid) == 2) {
 			n_extra_ids++;
 			i++;
 		} else {
-			usage();
-			return 2;
+			return 0;
 		}
 	}
-	return cmd == PROBE ? probe() : cmd == STATUS ? status() : cmd == CHECK ? 0 : run();
+	return 1;
+}
+
+/* SIGHUP: read the options again from the file named by $OPTIONS_FILE, without letting go of the
+ * adapters. The virtual pads are only replaced if they have to look different. */
+static void reload(void)
+{
+	static char buf[1024];          /* option values are not copied */
+	const char *file = getenv("OPTIONS_FILE");
+	const struct identity *was = identity;
+	int rumble = opt_rumble, fd = file ? open(file, O_RDONLY | O_CLOEXEC) : -1, argc = 0, i;
+	char *argv[64], *t;
+	ssize_t n;
+
+	if (fd < 0)
+		return;
+	n = read(fd, buf, sizeof buf - 1);
+	close(fd);
+	buf[n > 0 ? n : 0] = 0;
+	for (t = strtok(buf, " \t\r\n"); t && argc < 64; t = strtok(NULL, " \t\r\n"))
+		argv[argc++] = t;
+	if (!parse_options(argc, argv))
+		logmsg("invalid options in %s", file);
+	for (i = 0; i < MAX_PADS; i++) {
+		struct pad *p = &pads[i];
+		char port[sizeof p->port];
+		int64_t expires = p->expires;
+
+		p->mapped = 0;
+		if (p->ufd < 0)
+			continue;
+		if (identity == was && !opt_rumble == !rumble) {
+			pad_flush(p);   /* what is held now gets its new meaning */
+			continue;
+		}
+		strcpy(port, p->port);
+		pad_destroy(p);
+		if (pad_create(p, port, p->usb >= 0 && opt_rumble))
+			p->dead = 1;    /* attach it again */
+		p->expires = expires;
+	}
+	logmsg("options changed");
+}
+
+int main(int argc, char **argv)
+{
+	const char *cmd = "run";
+	int strong, weak;
+
+	if (argc == 3 && !strcmp(argv[1], "test"))
+		return test_input(argv[2]);
+	if (argc == 4 && !strcmp(argv[1], "rumble") && number(argv[2], 0, 100, &strong) &&
+	    number(argv[3], 0, 100, &weak))
+		return test_rumble(strong, weak);
+	if (argc == 2 && !strcmp(argv[1], "--version")) {
+		puts(VERSION);
+		return 0;
+	}
+	if (argc > 1 && argv[1][0] != '-') {
+		cmd = argv[1];
+		argc--;
+		argv++;
+	}
+	if (!parse_options(argc - 1, argv + 1)) {
+		usage();
+		return 2;
+	}
+	if (!strcmp(cmd, "run"))
+		return run();
+	if (!strcmp(cmd, "probe"))
+		return probe();
+	if (!strcmp(cmd, "status"))
+		return status();
+	if (!strcmp(cmd, "check"))
+		return 0;
+	usage();
+	return 2;
 }

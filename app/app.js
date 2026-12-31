@@ -5,7 +5,7 @@
 
   var DIRS = '/var/lib/webosbrew/8bitdo /media/developer/8bitdo /home/root/8bitdo';
   var APP_ID = 'com.nickcst.eightbitdo';
-  var SAVE_DELAY = 1200;        // the controller drops out briefly when the driver restarts
+  var SAVE_DELAY = 1200;        // a new controller type makes the controller drop out briefly
   var LEARN_MS = 12000;
 
   var RUMBLE = [[0, 'Off'], [25, 'Light'], [50, 'Medium'], [75, 'Strong'], [100, 'Full']];
@@ -38,6 +38,7 @@
       if (over) return;
       over = true;
       clearTimeout(timer);
+      if (bridge && bridge.cancel) bridge.cancel();
       done(err, out || '');
     }
     if (!Bridge) { finish({ kind: 'nobridge', text: 'Not running on a TV' }); return; }
@@ -599,9 +600,9 @@
 
   function testController() {
     var d, left, right, grid, hint, sticks, chips = [], seen = {}, count = 0, timer, key = '0',
-      active = 0, heldB = 0, rumbling = false, pulled = [false, false], live = null, lastPads = 0;
+      active = 0, heldA = true, heldB = 0, rumbling = false, pulled = [false, false], live = null, lastPads = 0;
     if (saveTimer || saving) { toast('Saving first'); setTimeout(function () { if (!dialog) testController(); }, 1500); return; }
-    d = openDialog('Test controller', 'Press every button, move both sticks, and pull LT or RT to feel the rumble.', true);
+    d = openDialog('Test controller', 'Press every button, move both sticks, and press A or pull LT or RT to feel the rumble.', true);
     d.box.classList.add('test');
     left = el('div', 'test-art');
     left.innerHTML = Controller.svg(set.pad);
@@ -643,11 +644,13 @@
 
     function rumble(strong, weak) {
       if (rumbling) return;
-      if (!set.rumble) { toast('Rumble is off'); return; }
+      if (!set.rumble) { say('Rumble is off in the settings.'); return; }
       rumbling = true;
       driver('rumble ' + strong + ' ' + weak, function (err) {
         rumbling = false;
-        if (err && dialog === d) toast(/not available/.test(err.text) ? 'No rumble in this mode' : 'Rumble failed');
+        if (dialog !== d) return;
+        if (err) hint.textContent = (/not available/.test(err.text) ? 'This connection has no rumble. Switch the controller to X-input mode.' : 'Rumble failed: ' + err.text);
+        else toast('Rumble sent');
       });
     }
 
@@ -662,6 +665,7 @@
         c.firstChild.style.width = Math.round(v * 100) + '%';
         if (v > 0.15) {
           any = true;
+          if (i === 0 && !heldA && d.focus < 3) d.items[d.focus].enter();
           if (!seen[i]) { seen[i] = true; count++; c.classList.add('seen'); say(); }
         }
         if (i === 6 || i === 7) {
@@ -675,10 +679,11 @@
         s.text.textContent = Math.round(x * 100) + ', ' + Math.round(y * 100);
         if (Math.abs(x) > 0.4 || Math.abs(y) > 0.4) any = true;       // sticks move the focus as well
       });
+      heldA = !!(pad && pad.buttons[0] && pad.buttons[0].pressed);
       if (any) active = Date.now();
       if (pad && pad.buttons[1] && pad.buttons[1].pressed) {
         heldB = heldB || Date.now();
-        if (Date.now() - heldB > HOLD_B_MS) closeDialog();
+        if (Date.now() - heldB > HOLD_B_MS) { closeDialog(); ignoreKeysUntil = Date.now() + 1000; }
       } else {
         heldB = 0;
       }
@@ -717,7 +722,8 @@
           });
         }
         lastPads = r.pads.length;
-        timer = setTimeout(poll, r.pads.length ? 0 : 700);
+        /* every call starts a program on the TV */
+        timer = setTimeout(poll, !r.pads.length || d.browserPad ? 1000 : 50);
       });
     })();
     say('Looking for the controller');
@@ -764,6 +770,8 @@
     if (k < 37 && k !== 13 && !back) return;
     if (!back && k !== 13 && k > 40) return;
     e.preventDefault();
+    if (Date.now() < ignoreKeysUntil) { ignoreKeysUntil = Date.now() + 1000; return; }
+    if (!(d && d.key) && !fresh(k, 'tv')) return;
     if (d && d.key) d.key(e, function () { pressed(k, back, false); }); else pressed(k, back, e.repeat);
   });
 
@@ -797,6 +805,37 @@
   }
   $('panel').addEventListener('wheel', function (e) { scrollBy(e.deltaY > 0 ? 1 : -1); });
 
+  /* The TV turns controller buttons into remote-control keys, but not always. So the app also reads
+   * the controller itself; whichever comes second for the same press is dropped. */
+  var ignoreKeysUntil = 0, last = {}, padHeld = {}, frameId = 0;
+  function fresh(k, source) {
+    var l, now = Date.now();
+    if (k === 27) k = 461;
+    l = last[k];
+    if (l && l.source !== source && now - l.time < 350) return false;
+    last[k] = { source: source, time: now };
+    return true;
+  }
+
+  function navigate(pad) {
+    var x = pad ? pad.axes[0] : 0, y = pad ? pad.axes[1] : 0, now = Date.now();
+    function down(i) { return !!(pad && pad.buttons[i] && pad.buttons[i].pressed); }
+    [[38, down(12) || y < -0.6], [40, down(13) || y > 0.6], [37, down(14) || x < -0.6], [39, down(15) || x > 0.6],
+      [13, down(0)], [461, down(1)]].forEach(function (n) {
+      var k = n[0], again = padHeld[k] && now >= padHeld[k] && k < 41 && k > 36;
+      if (!n[1]) { padHeld[k] = 0; return; }
+      if (padHeld[k] && !again) return;
+      padHeld[k] = now + (again ? 130 : 400);
+      if (dialog && dialog.input) return;               // the controller test
+      if (fresh(k, 'pad')) pressed(k, k === 461, again);
+    });
+  }
+
+  function animate() {
+    cancelAnimationFrame(frameId);
+    frameId = requestAnimationFrame(frame);
+  }
+
   function frame() {
     var list = navigator.getGamepads ? navigator.getGamepads() : [], pad = null, i;
     for (i = 0; i < list.length; i++)
@@ -806,18 +845,19 @@
       dialog.browserPad = !!pad;        // smoother than asking the driver, where the TV has it
       if (pad) dialog.input(pad); else dialog.tick();
     }
-    if (!document.hidden) requestAnimationFrame(frame);
+    navigate(pad);
+    if (!document.hidden) animate();
   }
 
   document.addEventListener('visibilitychange', function () {
     if (document.hidden) return;
     refresh();
-    requestAnimationFrame(frame);
+    animate();
   });
   setInterval(function () { if (!document.hidden && !dialog && screen === 'settings') refresh(); }, 4000);
 
   drawPad();
   $('art').className = 'off';
   refresh();
-  requestAnimationFrame(frame);
+  animate();
 })();

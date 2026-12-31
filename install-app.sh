@@ -3,6 +3,10 @@
 set -e
 cd "$(dirname "$0")"
 [ -n "${1:-}" ] || { echo "usage: sh install-app.sh root@<tv-ip>" >&2; exit 2; }
+set -- "$1" dist/8bitdo-driver-*.ipk
+[ $# = 2 ] && [ -f "$2" ] || { echo "expected one dist/8bitdo-driver-<version>.ipk" >&2; exit 1; }
+IPK=$2
+echo "Installing $IPK"
 
 ssh "$1" 'F=/tmp/8bitdo-driver.ipk; L=/tmp/8bitdo-app.log
 	cat > $F || exit 1
@@ -19,4 +23,4 @@ ssh "$1" 'F=/tmp/8bitdo-driver.ipk; L=/tmp/8bitdo-app.log
 	if [ $rc = 0 ]; then echo "Installed. Open \"8BitDo Driver\" on the TV."
 	else echo "The TV did not install the app:" >&2; cat $L >&2; fi
 	rm -f $F $L
-	exit $rc' < dist/8bitdo-driver.ipk
+	exit $rc' < "$IPK"

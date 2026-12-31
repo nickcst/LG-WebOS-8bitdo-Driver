@@ -453,6 +453,10 @@ int main(int argc, char **argv)
 	CHECK(waitpid(start(argv[1], "rumble", "100 0"), &st, 0) > 0 && !WEXITSTATUS(st) &&
 	      WAIT(a->n_rumble >= 2, 1000) && a->rumble[0][0] == 0xff && !a->rumble[0][1] &&
 	      !a->rumble[1][0], "rumble test runs one motor and stops");
+	int rumbles = 0;
+	for (int i = 0; i < 10; i++)
+		rumbles += waitpid(start(argv[1], "rumble", "0 50"), &st, 0) > 0 && !WEXITSTATUS(st);
+	CHECK(rumbles == 10, "rumble test keeps working (%d of 10)", rumbles);
 	a->n_rumble = 0;
 
 	/* --- rumble */
@@ -745,6 +749,36 @@ int main(int argc, char **argv)
 	ms(50);
 	report(a, none, 20);
 	CHECK(WAIT(luna_calls(LG_HOME_CALL) == 1, 3000), "falls back to LG's Home without a default");
+	close(fd);
+	kill(drv, SIGTERM);
+	waitpid(drv, &st, 0);
+
+	/* --- options changed while running */
+	FILE *f;
+#define OPTIONS(text) ((f = fopen("/tmp/options", "w")) && fputs(text, f) >= 0 && !fclose(f) && !kill(drv, SIGHUP))
+	setenv("OPTIONS_FILE", "/tmp/options", 1);
+	a->awake = 0;
+	drv = start(argv[1], "run", "-v --map a:b");
+	CHECK(WAIT(npads() == 1 && a->awake, 6000), "starts for a change of options");
+	fd = open_pad(0);
+	report(a, press, 20);
+	CHECK(WAIT(key(fd, BTN_B), 2000) && !key(fd, BTN_A), "A acts as B at first");
+	report(a, none, 20);
+	CHECK(OPTIONS("-v --map a:y --swap-ab\n"), "options changed");
+	report(a, press, 20);
+	CHECK(WAIT(key(fd, BTN_Y) && !key(fd, BTN_B), 3000), "then as Y, on the same pad");
+	CHECK(OPTIONS("-v --map a:x --swap-ab\n") && WAIT(key(fd, BTN_X) && !key(fd, BTN_Y), 3000), "also for a button that is held");
+	report(a, none, 20);
+	ms(100);
+	close(fd);
+	a->led = 99;
+	CHECK(OPTIONS("-v --pad ds4\n"), "controller type changed");
+	ms(500);
+	CHECK(npads() == 1 && a->led == 99, "the pad is replaced, the adapter stays attached");
+	fd = open_pad(0);
+	CHECK(looks_like(fd, "Sony Interactive Entertainment Wireless Controller", 0x09cc, 255), "as the new type");
+	report(a, press, 20);
+	CHECK(WAIT(key(fd, BTN_A), 2000) && !key(fd, BTN_Y), "without the old assignments");
 	close(fd);
 	kill(drv, SIGTERM);
 	waitpid(drv, &st, 0);

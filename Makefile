@@ -1,7 +1,7 @@
 # Cross-compiles static binaries with zig (pip install ziglang, or a zig on the PATH).
 ZIG     ?= $(shell command -v zig >/dev/null 2>&1 && echo zig || echo python3 -m ziglang)
 ARES_PACKAGE ?= npx -y -p @webos-tools/cli@3.2.6 ares-package
-VERSION ?= 1.6.0
+VERSION ?= 1.7.0
 CFLAGS   = -std=gnu11 -O2 -Wall -Wextra -Wno-gnu-variable-sized-type-not-at-end -static -s -DVERSION='"$(VERSION)"'
 
 all: bin/8bitdo-driver-armv7 bin/8bitdo-driver-aarch64
@@ -17,8 +17,9 @@ bin/8bitdo-driver-aarch64: src/8bitdo-driver.c Makefile
 
 # The settings app, with the driver inside. Needs Node.js.
 APPFILES = $(wildcard app/*) install.sh uninstall.sh 8bitdo-start
-ipk: dist/8bitdo-driver.ipk
-dist/8bitdo-driver.ipk: all $(APPFILES)
+IPK = dist/8bitdo-driver-$(VERSION).ipk
+ipk: $(IPK)
+$(IPK): all $(APPFILES)
 	rm -rf build/app build/ipk
 	mkdir -p build/app/driver build/ipk dist
 	cp app/* build/app/
@@ -27,6 +28,7 @@ dist/8bitdo-driver.ipk: all $(APPFILES)
 	echo 'var BUNDLED_VERSION = "$(VERSION)";' > build/app/version.js
 	rm build/app/*.bak
 	$(ARES_PACKAGE) --no-minify -o build/ipk build/app
+	rm -f dist/*.ipk
 	mv build/ipk/*.ipk $@
 
 build/e2e: tests/e2e.c
@@ -42,6 +44,7 @@ test-app: ipk
 	mkdir -p build/native
 	$(ZIG) cc $(CFLAGS) -o build/native/8bitdo-driver src/8bitdo-driver.c
 	node tests/app-test.js
+	grep -q "$(IPK)" README.md      # the download link
 	sh tests/install-app-test.sh
 
 clean:

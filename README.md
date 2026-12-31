@@ -3,9 +3,9 @@
 Makes 8BitDo controllers work through their 2.4 GHz USB adapter on a **rooted** LG webOS TV.
 Written for a 55QNED85A6C.
 
-> **Status:** version 1.5.0 and its settings app are confirmed working on a 55QNED85A6C with an 8BitDo adapter
-> that shows up as `2dc8:301c` while idle. The controller test (new in 1.6.0), other adapters and several
-> players at once are only tested with emulated adapters so far.
+> **Status:** version 1.7.0 and its settings app, including rumble, are confirmed working on a 55QNED85A6C with an
+> 8BitDo adapter that shows up as `2dc8:301c` while idle. Other adapters and several players at once are only
+> tested with emulated adapters.
 
 It is one small static program: no Python, libraries or kernel modules needed on the TV. Apps see
 each controller as an Xbox Series X|S controller, or another type you choose. Up to four adapters work at once.
@@ -45,6 +45,8 @@ The driver starts right away and on every boot. The installer ends with a report
 An LG firmware update can remove root, and the driver with it.
 
 ## Settings app
+
+**[Download version 1.7.0](https://github.com/nickcst/LG-WebOS-8bitdo-Driver/raw/main/dist/8bitdo-driver-1.7.0.ipk)** (.ipk)
 
 ![The settings app](docs/app.png)
 
@@ -124,7 +126,7 @@ Not supported: Switch mode, and 8BitDo's Xbox-licensed models, which use a diffe
 pip install ziglang
 make          # builds bin/ for 32- and 64-bit ARM
 make test     # needs qemu-system-aarch64, zstd, cpio, kmod, dpkg, curl
-make ipk      # builds dist/8bitdo-driver.ipk, needs Node.js
+make ipk      # builds the .ipk in dist/, needs Node.js
 make test-app # needs Node.js with playwright
 ```
 

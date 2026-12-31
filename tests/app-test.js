@@ -65,6 +65,7 @@ const check = (ok, what) => { console.log((ok ? 'ok    ' : 'FAIL  ') + what); if
       window.tvExec(JSON.parse(args).command).then(r => this.onservicecallback(JSON.stringify(r)));
     };
     window.pad = null;
+    window.close = () => { window.left = true; };
     navigator.getGamepads = () => [null, window.pad];
   });
   const key = async (...names) => { for (const n of names) await page.keyboard.press(n); };
@@ -134,7 +135,7 @@ const check = (ok, what) => { console.log((ok ? 'ok    ' : 'FAIL  ') + what); if
   await press([]);
   check((await text('.hint')).startsWith('2 of 17') && await page.locator('.chip.seen').count() === 2, 'test: remembers what was tested');
   await press([6]);
-  check(tv.commands.some(c => /rumble 100 0;/.test(c)), 'test: LT rumbles');
+  check(tv.commands.filter(c => /rumble 100 0;/.test(c)).length === 2, 'test: A and LT rumble');
   await press([]); await page.waitForTimeout(900);
   await key('ArrowRight'); await page.waitForTimeout(500);
   await key('Enter'); await page.waitForTimeout(600);
@@ -148,7 +149,32 @@ const check = (ok, what) => { console.log((ok ? 'ok    ' : 'FAIL  ') + what); if
   check(await page.locator('.chip.on').count() === 1, 'test: works with the browser\'s gamepad');
   await page.waitForTimeout(1500);
   check(!(await page.locator('#dialog').isVisible()), 'test: holding B leaves');
-  await page.evaluate(() => { window.pad = null; });
+  await page.keyboard.press('Escape');         // the TV's version of the same B, still held
+  await page.waitForTimeout(100);
+  check(await page.evaluate(() => !window.left), 'test: leaving with B does not leave the app');
+  await page.evaluate(() => { window.pad = null; }); await page.waitForTimeout(1200);
+
+  // the menu reads the controller itself, and does not count a press twice
+  const tap = async (b, key) => {
+    await page.evaluate(i => { const b = Array.from({ length: 17 }, () => ({ pressed: false, value: 0 })); b[i] = { pressed: true, value: 1 };
+      window.pad = { mapping: 'standard', buttons: b, axes: [0, 0, 0, 0] }; }, b);
+    await page.waitForTimeout(60);
+    if (key) await page.keyboard.press(key);
+    await page.evaluate(() => { window.pad = { mapping: 'standard', buttons: Array.from({ length: 17 }, () => ({ pressed: false, value: 0 })), axes: [0, 0, 0, 0] }; });
+    await page.waitForTimeout(60);
+  };
+  await row('Rumble'); await page.waitForTimeout(400);
+  await tap(13);
+  check((await focused()).startsWith('Stick'), 'menu: the controller works without keys from the TV');
+  await tap(13, 'ArrowDown');
+  check((await focused()).startsWith('Test'), 'menu: the same press from the TV is not counted twice');
+  await page.waitForTimeout(400);
+  await tap(13); await tap(0);
+  check(await waitText('.box h2', 'Button layout'), 'menu: A opens');
+  await tap(1);
+  check(!(await page.locator('#dialog').isVisible()), 'menu: B goes back');
+  await page.evaluate(() => { window.pad = null; }); await page.waitForTimeout(400);
+
 
   await row('Button layout'); await key('Enter');
   check(/^A\s+B$/.test(await focused()), 'the layout shows swapped buttons');
@@ -190,6 +216,7 @@ const check = (ok, what) => { console.log((ok ? 'ok    ' : 'FAIL  ') + what); if
   check(await page.evaluate(() => document.querySelector('#art [data-b="0"]').classList.contains('on') &&
     /translate\(13/.test(document.querySelector('#art [data-b="10"]').getAttribute('transform'))), 'shows live input');
   await shot('live');
+  await page.evaluate(() => { window.pad = null; });
 
   await row('Diagnostics'); await key('Enter');
   check(await waitText('.log', 'Log:'), 'diagnostics');

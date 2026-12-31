@@ -21,8 +21,10 @@ sh /repo/install.sh > /dev/null 2>&1
 check "update without options keeps them" 'grep -q -- "--no-rumble --id 1234:abcd" $D/options'
 sh /repo/install.sh -- --pad nope > /dev/null 2>&1
 check "invalid options leave the working driver alone" 'up && grep -q -- "--no-rumble" $D/options'
+pid=$(pidof 8bitdo-driver)
 $D/8bitdo-start set --pad ds4 --guide app:com.example.game_1
-check "set changes options" 'tr "\0" " " < /proc/$(pidof 8bitdo-driver)/cmdline | grep -q -- "run --pad ds4 --guide app:com.example.game_1"'
+sleep 1
+check "set applies options without a restart" '[ "$(pidof 8bitdo-driver)" = "$pid" ] && tail -n 1 /tmp/8bitdo-driver.log | grep -q "options changed"'
 check "set rejects invalid options" '! $D/8bitdo-start set --pad nope 2>/dev/null && grep -q ds4 $D/options && up'
 check "status" '$D/8bitdo-start status | tee /dev/stderr | grep -q "^{\"options\":\"--pad ds4 --guide app:com.example.game_1\",\"driver\":{\"version\":\"[0-9.]*\",\"running\":true,\"adapters\":\[\],\"extra\":\"[^\"]*\",\"extraCount\":[0-9]*}}$"'
 check "only one instance" '[ $(pidof 8bitdo-driver | wc -w) = 1 ]'
