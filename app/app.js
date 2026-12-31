@@ -554,7 +554,10 @@
   /* Wait until the driver reports a button that a standard controller does not have. */
   function learn(name, at) {
     var d, timer, end, start = null;
-    d = openDialog('Press ' + name + ' now', 'Press and release it. The app waits a few seconds.');
+    d = openDialog('Press ' + name + ' now', adapterMode() === 'xinput' ?
+      'If the TV does not see it, or it acts like another button, the controller has to be in D-input mode: turn it off, ' +
+      'then hold B while you turn it on again.' :
+      'Press and release it. The app waits a few seconds.');
     d.box.appendChild(el('div', 'pulse'));
     buttons(d, [['Cancel', function () { layout(at); }]]);
     d.back = function () { layout(at); };
@@ -582,10 +585,21 @@
     })();
   }
 
+  /* 'xinput' or 'dinput', or undefined without a controller. */
+  function adapterMode() {
+    var a = info && info.driver ? info.driver.adapters : [], i;
+    for (i = 0; i < a.length; i++)
+      if (a[i].state === 'xinput' || a[i].state === 'dinput') return a[i].state;
+  }
+
   function notSeen(name, at) {
     var d = openDialog('The TV did not see ' + name,
-      'Many 8BitDo controllers do not send their extra buttons in X-input mode. Two things can help: switch the controller to ' +
-      'D-input mode, where some models do send them, or assign the button on the controller itself. The manual describes both.');
+      adapterMode() === 'dinput' ?
+      'The controller is in D-input mode, but this button did not arrive as a button of its own. If you assigned it on the ' +
+      'controller or in 8BitDo\u2019s software, clear that first. An update of the controller and its adapter can help too.' :
+      'In X-input mode the controller hides its extra buttons from the TV. Turn it off, then hold B while you turn it on: that is ' +
+      'D-input mode on most models with a 2.4 GHz adapter. If that does not work, update the controller and its adapter, or ' +
+      'assign the button on the controller itself.');
     buttons(d, [['Try again', function () { learn(name, at); }, true], ['Back', function () { layout(at); }]]);
     d.back = function () { layout(at); };
   }

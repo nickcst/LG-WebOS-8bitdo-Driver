@@ -38,7 +38,7 @@ static int failures;
 struct emu {
 	uint16_t vid, pid;
 	const char *product;
-	int hid;
+	int hid;                /* 0, or which of hids[] */
 	uint8_t ep_in, ep_out;
 	int port, sock;
 	pthread_t thr;
@@ -48,7 +48,7 @@ struct emu {
 	int n_rumble;
 	uint32_t pend[MAXQ];
 	int n_pend;
-	uint8_t q[MAXQ][32];
+	uint8_t q[MAXQ][64];
 	int qlen[MAXQ], n_q;
 };
 
@@ -62,6 +62,31 @@ static const uint8_t hid_desc[] = {
 	0x05, 0x02, 0x09, 0xc4, 0x09, 0xc5, 0x95, 0x02, 0x81, 0x02,
 	0xc0,
 };
+
+/* Ultimate 2C, 2.4 GHz: report ID 1, 16 buttons, hat in a byte of its own, 4 axes, R2, L2 */
+static const uint8_t hid_2c[] = {
+	0x05, 0x01, 0x09, 0x05, 0xa1, 0x01, 0x85, 0x01,
+	0x05, 0x09, 0x19, 0x01, 0x29, 0x10, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x10, 0x81, 0x02,
+	0x05, 0x01, 0x09, 0x39, 0x15, 0x00, 0x25, 0x07, 0x75, 0x08, 0x95, 0x01, 0x81, 0x42,
+	0x09, 0x30, 0x09, 0x31, 0x09, 0x32, 0x09, 0x35, 0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08, 0x95, 0x04, 0x81, 0x02,
+	0x05, 0x02, 0x09, 0xc4, 0x09, 0xc5, 0x95, 0x02, 0x81, 0x02,
+	0xc0,
+};
+
+/* Ultimate 2 Wireless: hat, 4 axes, R2, L2, 16 buttons, 24 bytes the kernel gets no meaning for
+ * (the first has L4 and R4), and output report 5 for the motors */
+static const uint8_t hid_u2[] = {
+	0x05, 0x01, 0x09, 0x05, 0xa1, 0x01, 0x85, 0x01,
+	0x05, 0x01, 0x09, 0x39, 0x15, 0x00, 0x25, 0x07, 0x75, 0x08, 0x95, 0x01, 0x81, 0x42,
+	0x09, 0x30, 0x09, 0x31, 0x09, 0x32, 0x09, 0x35, 0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08, 0x95, 0x04, 0x81, 0x02,
+	0x05, 0x02, 0x09, 0xc4, 0x09, 0xc5, 0x95, 0x02, 0x81, 0x02,
+	0x05, 0x09, 0x19, 0x01, 0x29, 0x10, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x10, 0x81, 0x02,
+	0x75, 0x08, 0x95, 0x18, 0x81, 0x01,
+	0x06, 0x00, 0xff, 0x85, 0x05, 0x09, 0x01, 0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08, 0x95, 0x04, 0x91, 0x02,
+	0xc0,
+};
+static const struct { const uint8_t *d; int len; } hids[] = {
+	{ 0 }, { hid_desc, sizeof hid_desc }, { hid_2c, sizeof hid_2c }, { hid_u2, sizeof hid_u2 } };
 
 static int rd(int fd, void *b, size_t n)
 {
@@ -110,7 +135,7 @@ static int descriptor(struct emu *e, const uint8_t *s, uint8_t *o)
 	case 2:
 		if (e->hid) {
 			uint8_t d[34] = { 9, 2, 34, 0, 1, 1, 0, 0xa0, 250, 9, 4, 0, 0, 1, 3, 0, 0, 0,
-				9, 0x21, 0x11, 1, 0, 1, 0x22, sizeof hid_desc, 0, 7, 5, e->ep_in, 3, 32, 0, 4 };
+				9, 0x21, 0x11, 1, 0, 1, 0x22, hids[e->hid].len, 0, 7, 5, e->ep_in, 3, 64, 0, 4 };
 			memcpy(o, d, sizeof d);
 			return sizeof d;
 		} else {
@@ -134,8 +159,10 @@ static int descriptor(struct emu *e, const uint8_t *s, uint8_t *o)
 			o[2 + 2 * i] = str[i], o[3 + 2 * i] = 0;
 		return o[0];
 	case 0x22:
-		memcpy(o, hid_desc, sizeof hid_desc);
-		return e->hid ? (int)sizeof hid_desc : -1;
+		if (!e->hid)
+			return -1;
+		memcpy(o, hids[e->hid].d, hids[e->hid].len);
+		return hids[e->hid].len;
 	}
 	return -1;
 }
@@ -164,6 +191,10 @@ static void *emu_main(void *arg)
 		} else if (ep == 0) {
 			if (!in && len)
 				rd(e->sock, data, len);
+			if (!in && len == 5 && data[0] == 5 && e->n_rumble < MAXQ) {
+				e->rumble[e->n_rumble][0] = data[1];
+				e->rumble[e->n_rumble++][1] = data[2];
+			}
 			if ((setup[0] & 0x80) && setup[1] == 6)
 				n = descriptor(e, setup, data);
 			else if (setup[0] == 0xc1 && setup[1] == 1 && !e->hid)
@@ -215,7 +246,7 @@ static struct emu *plug(int port, uint16_t vid, uint16_t pid, const char *produc
 
 	e->vid = vid, e->pid = pid, e->product = product, e->hid = hid;
 	e->ep_in = in, e->ep_out = out, e->port = port;
-	e->awake = hid;
+	e->awake = !!hid;
 	pthread_mutex_init(&e->mu, NULL);
 	if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv))
 		exit(3);
@@ -418,7 +449,7 @@ int main(int argc, char **argv)
 	ms(1500);
 	report(a, press, 20);
 	CHECK(!a->awake, "adapter is silent before the driver runs");
-	drv = start(argv[1], "run", "--verbose --map k13f:lb");
+	drv = start(argv[1], "run", "--verbose --map k13f:lb --map k132:x --map k135:y --map r10.0:l3 --map r10.1:r3");
 	CHECK(WAIT(npads() == 1, 5000), "virtual pad appears for 2dc8:3106");
 	CHECK(WAIT(a->awake, 3000), "adapter received the LED wake-up packet");
 	CHECK(a->led == 2 && a->caps >= 2, "LED is player 1, capability requests sent");
@@ -519,6 +550,66 @@ int main(int argc, char **argv)
 	waitpid(pr, &st, 0);
 	CHECK(WIFEXITED(st) && !WEXITSTATUS(st), "probe reports a usable adapter");
 
+	unplug(d);
+	CHECK(WAIT(npads() == 1, 20000), "D-input pad is removed");
+
+	/* --- D-input on an Ultimate 2C, whose adapter still calls itself IDLE */
+	d = plug(1, 0x2dc8, 0x301c, "IDLE", 2, 0x81, 0);
+	ms(2500);
+	CHECK(npads() == 1 && strstr(output(argv[1], "status"), "\"idle\""), "idle HID adapter is left alone");
+	static const uint8_t c_a[10] = { 1, 0x01, 0, 8, 127, 127, 127, 127 }, c_l4[10] = { 1, 0x04, 0, 8, 127, 127, 127, 127 },
+		c_r4[10] = { 1, 0x20, 0, 8, 127, 127, 127, 127 }, c_home[10] = { 1, 0, 0x10, 8, 127, 127, 127, 127 },
+		c_none[10] = { 1, 0, 0, 8, 127, 127, 127, 127 };
+	report(d, c_a, 10);
+	report(d, c_none, 10);
+	CHECK(WAIT(npads() == 2, 5000), "a press brings it into use");
+	CHECK(strstr(output(argv[1], "status"), "\"dinput\""), "and status says so");
+	fd2 = open_pad(1);
+	report(d, c_l4, 10);
+	CHECK(WAIT(key(fd2, BTN_X), 2000) && !key(fd2, BTN_MODE), "L4 has its own assignment and is not Home");
+	CHECK(file_has("/tmp/8bitdo-driver.extra", "k132"), "L4 reported for learning");
+	report(d, c_r4, 10);
+	CHECK(WAIT(key(fd2, BTN_Y), 2000) && !key(fd2, BTN_X), "R4 too");
+	report(d, c_home, 10);
+	CHECK(WAIT(key(fd2, BTN_MODE), 2000) && !key(fd2, BTN_Y), "Home is Home");
+	report(d, c_none, 10);
+	CHECK(WAIT(!key(fd2, BTN_MODE), 2000), "released");
+	close(fd2);
+	unplug(d);
+	ms(500);
+
+	/* --- the same player comes back with an Ultimate 2 Wireless in D-input mode */
+	d = plug(1, 0x2dc8, 0x6012, "8BitDo Ultimate 2 Wireless", 3, 0x81, 0);
+	uint8_t u[34] = { 1, 8, 127, 127, 127, 127 };
+	ms(3000);
+	CHECK(npads() == 2, "Ultimate 2 is in use");
+	fd2 = open_pad(1);
+	u[8] = 0x20;
+	report(d, u, 34);
+	CHECK(WAIT(key(fd2, BTN_Y), 2000), "left paddle");
+	u[8] = 0x04;
+	report(d, u, 34);
+	CHECK(WAIT(key(fd2, BTN_X), 2000) && !key(fd2, BTN_Y), "right paddle");
+	ms(300);
+	u[8] = 0, u[10] = 1;
+	report(d, u, 34);
+	CHECK(WAIT(key(fd2, BTN_THUMBL), 2000) && !key(fd2, BTN_X), "L4, which the kernel does not know");
+	CHECK(file_has("/tmp/8bitdo-driver.extra", "r10.0"), "and it is reported for learning");
+	ms(300);
+	u[10] = 2;
+	report(d, u, 34);
+	CHECK(WAIT(key(fd2, BTN_THUMBR), 2000) && !key(fd2, BTN_THUMBL), "R4");
+	CHECK(file_has("/tmp/8bitdo-driver.extra", "r10.1"), "and it is reported for learning");
+	u[10] = 0;
+	report(d, u, 34);
+	CHECK(WAIT(!key(fd2, BTN_THUMBR), 2000), "released");
+	struct ff_effect fy = { .type = FF_RUMBLE, .id = -1, .replay = { .length = 300 },
+		.u.rumble = { .strong_magnitude = 0xc000, .weak_magnitude = 0x4000 } };
+	play.code = ioctl(fd2, EVIOCSFF, &fy) ? 0 : fy.id;
+	CHECK(fy.id >= 0 && write(fd2, &play, sizeof play) == sizeof play && WAIT(d->n_rumble >= 2, 3000) &&
+	      d->rumble[0][0] == 0xc0 && d->rumble[0][1] == 0x40 && !d->rumble[1][0] && !d->rumble[1][1],
+	      "rumble in D-input mode starts and stops");
+	close(fd2);
 	unplug(d);
 
 	/* --- clean shutdown */
