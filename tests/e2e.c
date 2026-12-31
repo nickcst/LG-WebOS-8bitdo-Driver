@@ -582,6 +582,27 @@ static void test_tv(const char *bin)
 	ms(5500);
 	CHECK(!count(rcu, KEY_POWER, 1), "without the power key, which would turn it off");
 
+	/* an adapter that does not show that it waits, and a quick hand */
+	report(e, home, 20);
+	ms(2600);
+	unplug(e);
+	CHECK(WAIT(luna_calls("powerOff") == 2, 2000), "turned off by hand again");
+	tv_power("Active Standby");
+	ms(1500);
+	e = plug(3, 0x2dc8, 0x310b, "8BitDo Ultimate 2 Wireless", 0, 0x81, 0x02);
+	CHECK(WAIT(luna_calls("power/powerOn") == 3, 3000), "and on after two seconds");
+	tv_power("Active");
+	ms(1500);
+	/* the remote turns the TV off, and its USB port loses power for a moment */
+	tv_power("Active Standby");
+	unplug(e);
+	ms(1500);
+	e = plug(3, 0x2dc8, 0x310b, "8BitDo Ultimate 2 Wireless", 0, 0x81, 0x02);
+	ms(4500);
+	CHECK(luna_calls("power/powerOn") == 3 && !count(rcu, KEY_POWER, 1), "a port that is switched off and on leaves the TV off");
+	tv_power("Active");
+	ms(1500);
+
 	/* the Home screen, LG's and one's own */
 	static const uint8_t p_a[20] = { 0, 20, 0, 0x10 };
 	WAIT(npads() == 1, 3000);

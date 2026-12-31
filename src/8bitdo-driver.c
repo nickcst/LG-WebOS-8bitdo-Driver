@@ -941,6 +941,31 @@ static int idle_before(const char *port, int waiting)
 	return 1;
 }
 
+/* Not every adapter shows that it waits, so remember, too, when a controller went away and how. One
+ * that was turned off by hand and is back was turned on. Otherwise the TV may have switched the
+ * port off and on on its way to standby, so it has to have been away for longer. */
+#define BACK_BY_HAND_MS 1200
+#define BACK_MS 10000
+static int64_t went_away(const char *port, int by_hand)         /* by_hand < 0 asks: may it turn the TV on? */
+{
+	static struct { char port[32]; int64_t at; int by_hand; } tab[8];
+	static int next;
+	int i;
+
+	for (i = 0; i < 8; i++)
+		if (!strcmp(tab[i].port, port))
+			break;
+	if (by_hand < 0)
+		return i < 8 && now_ms() - tab[i].at >= (tab[i].by_hand ? BACK_BY_HAND_MS : BACK_MS);
+	if (i == 8) {
+		i = next++ % 8;
+		snprintf(tab[i].port, sizeof tab[i].port, "%s", port);
+	}
+	tab[i].at = now_ms();
+	tab[i].by_hand = by_hand;
+	return 1;
+}
+
 /* ---- Letting the adapter end the TV's sleep. When a controller is turned on, its adapter leaves the
  * bus and comes back as another device, so the USB ports above it have to be allowed to wake the
  * TV, too. The same happens when a controller goes to sleep, which must not turn the TV on. The driver
@@ -1665,6 +1690,7 @@ static void detach(struct pad *p)
 	int64_t now = now_ms(), end = p->home_down ? now : p->home_let_go;
 	int by_hand = p->home_since && end - p->home_since >= OFF_HOLD_MS && now - end <= OFF_LET_GO_MS;
 	logmsg("player %d: adapter disconnected%s", p->player, by_hand ? ", controller turned off by hand" : "");
+	went_away(p->port, by_hand);
 	if (by_hand && opt_power_off && !stopping)
 		power_off_at = now + 400;       /* unless it comes right back */
 	p->home_down = 0;
@@ -1723,8 +1749,13 @@ static void attach(const struct usbdev *u, int evfd, const char *evname)
 	p->home_down = 0;
 	p->home_since = 0;
 	power_off_at = 0;
-	if (opt_power_on && idle_before(u->port, 0))
-		power_on_at = now_ms() + (resumed_at && now_ms() - resumed_at < 15000 ? 0 : 1000), power_on_until = now_ms() + 15000;
+	if (opt_power_on && (idle_before(u->port, 0) || went_away(u->port, -1))) {
+		power_on_at = now_ms() + (resumed_at && now_ms() - resumed_at < 15000 ? 0 : 300);
+		power_on_until = now_ms() + 15000;
+	} else if (tv_standby()) {
+		logmsg("the TV is left off: %s", opt_power_on ? "the controller was hardly gone" :
+		       "turning it on is not enabled");
+	}
 	logmsg("player %d: %04x:%04x \"%s\" on USB %s, %s", p->player, u->vid, u->pid, u->product,
 	       u->port, evfd >= 0 ? "D-input mode" : "X-input mode");
 }
@@ -1980,6 +2011,8 @@ static int power_line(const char *s)
 	tv_changing = f && strstr(s, "\"processing\":");
 	if (f)
 		sscanf(f + 9, "%31[^\"]", tv_state);
+	if (!strcmp(tv_state, "Active"))
+		power_on_check_at = 0;          /* it is on, whatever comes next */
 	if (strcmp(was, tv_state) && tv_state[0]) {
 		logmsg("the TV's power state is %s", tv_state);
 		if (was[0] && !strcmp(tv_state, "Active"))
@@ -2148,7 +2181,7 @@ static void power_timers(int64_t now)
 		} else if (tv_standby() || !tv_state[0]) {
 			/* unlike the power key, this can not turn it off */
 			luna("com.webos.service.tvpower/power/powerOn", "{\"reason\":\"remoteKey\"}");
-			power_on_check_at = now + 4000;
+			power_on_check_at = now + 3000;
 		}
 	}
 	if (power_on_check_at && now >= power_on_check_at) {
