@@ -25,6 +25,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <linux/input.h>
+#include <linux/uinput.h>
 
 #define VHCI "/sys/devices/platform/vhci_hcd.0/"
 #define MAXQ 64
@@ -430,6 +431,43 @@ static int driver_of(const char *want)
 	return n > 0 && strstr(b, want) != NULL;
 }
 
+/* The TV's own remote control device. */
+static int plug_rcu(void)
+{
+	struct uinput_setup s = { .name = "LGE RCU" };
+	struct dirent **d;
+	int fd = open("/dev/uinput", O_RDWR), ev = -1, n, i;
+	static const int keys[] = { KEY_UP, KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_ENTER, 412 };
+
+	ioctl(fd, UI_SET_EVBIT, EV_KEY);
+	for (i = 0; i < 6; i++)
+		ioctl(fd, UI_SET_KEYBIT, keys[i]);
+	if (ioctl(fd, UI_DEV_SETUP, &s) || ioctl(fd, UI_DEV_CREATE))
+		return -1;
+	ms(300);
+	n = scandir("/sys/class/input", &d, NULL, versionsort);
+	for (i = 0; i < n; i++) {
+		char p[300];
+		snprintf(p, sizeof p, "/sys/class/input/%.200s/device/name", d[i]->d_name);
+		if (!strncmp(d[i]->d_name, "event", 5) && file_has(p, "LGE RCU")) {
+			snprintf(p, sizeof p, "/dev/input/%.200s", d[i]->d_name);
+			ev = open(p, O_RDONLY | O_NONBLOCK);
+		}
+		free(d[i]);
+	}
+	free(d);
+	return ev;
+}
+
+/* What the luna-send stand-in reports about the on-screen keyboard. */
+static void keyboard(const char *focus)
+{
+	FILE *f = fopen("/tmp/ime", "a");
+
+	fprintf(f, "{\"currentWidget\":{\"focus\":%s},\"focusChanged\":true,\"subscribed\":true}\n", focus);
+	fclose(f);
+}
+
 int main(int argc, char **argv)
 {
 	static const uint8_t press[20] = { 0, 20, 0x01 | 0x10, 0x10 | 0x01, 200, 7,
@@ -449,7 +487,7 @@ int main(int argc, char **argv)
 	ms(1500);
 	report(a, press, 20);
 	CHECK(!a->awake, "adapter is silent before the driver runs");
-	drv = start(argv[1], "run", "--verbose --map k13f:lb --map k132:x --map k135:y --map r10.0:l3 --map r10.1:r3");
+	drv = start(argv[1], "run", "--verbose --map x14.7:remote --map k13f:lb --map k132:x --map k135:y --map r10.0:l3 --map r10.1:r3");
 	CHECK(WAIT(npads() == 1, 5000), "virtual pad appears for 2dc8:3106");
 	CHECK(WAIT(a->awake, 3000), "adapter received the LED wake-up packet");
 	CHECK(a->led == 2 && a->caps >= 2, "LED is player 1, capability requests sent");
@@ -466,6 +504,57 @@ int main(int argc, char **argv)
 	CHECK(ax(fd, ABS_RX) == -32768 && ax(fd, ABS_RY) == 32767, "right stick left/down");
 	CHECK(ax(fd, ABS_Z) == 802 && ax(fd, ABS_RZ) == 28, "triggers");
 	CHECK(!b->awake && !c->awake, "IDLE adapter and other vendors' pads left alone");
+
+	/* --- on-screen keyboard: the controller becomes the TV remote */
+	static const uint8_t p_a[20] = { 0, 20, 0, 0x10 }, p_right[20] = { 0, 20, 0x08 }, p_b[20] = { 0, 20, 0, 0x20 },
+		p_stick[20] = { 0, 20, 0, 0, 0, 0, 0xff, 0x7f }, p_toggle[20] = { 0, 20, [14] = 0x80 };
+	report(a, none, 20);
+	CHECK(WAIT(!key(fd, BTN_A), 2000), "released");
+	int rcu = plug_rcu();
+	struct input_event ie;
+	report(a, p_a, 20);
+	CHECK(WAIT(key(fd, BTN_A), 2000) && !key(rcu, KEY_ENTER), "A opens a search field");
+	keyboard("true");
+	CHECK(WAIT(!key(fd, BTN_A), 5000) && !key(rcu, KEY_ENTER), "keyboard opens: the held A types nothing");
+	report(a, none, 20);
+	ms(100);
+	report(a, p_a, 20);
+	CHECK(WAIT(key(rcu, KEY_ENTER), 2000) && !key(fd, BTN_A), "A is OK on the remote");
+	while (read(rcu, &ie, sizeof ie) > 0) { }
+	report(a, p_right, 20);
+	CHECK(WAIT(key(rcu, KEY_RIGHT), 2000) && !key(rcu, KEY_ENTER) && !ax(fd, ABS_HAT0X), "D-pad is the arrows");
+	ms(1000);
+	int reps = 0;
+	while (read(rcu, &ie, sizeof ie) > 0)
+		reps += ie.type == EV_KEY && ie.code == KEY_RIGHT && ie.value == 2;
+	CHECK(reps >= 3 && reps <= 8, "a held arrow repeats (%d)", reps);
+	report(a, p_stick, 20);
+	report(a, none, 20);
+	CHECK(WAIT(!key(rcu, KEY_RIGHT), 2000), "arrow released");
+	report(a, p_stick, 20);
+	CHECK(WAIT(key(rcu, KEY_RIGHT), 2000) && !ax(fd, ABS_X), "so is the left stick");
+	report(a, guide, 20);
+	CHECK(WAIT(key(fd, BTN_MODE), 2000) && !key(rcu, KEY_RIGHT), "Guide stays Guide");
+	report(a, p_b, 20);
+	CHECK(WAIT(key(rcu, 412), 2000), "B is Back");
+	keyboard("false");
+	CHECK(WAIT(!key(rcu, 412), 5000) && !key(fd, BTN_B), "keyboard closes: the held B does nothing in the app");
+	report(a, none, 20);
+	ms(100);
+	report(a, p_b, 20);
+	CHECK(WAIT(key(fd, BTN_B), 2000) && !key(rcu, 412), "then it is a controller again");
+	report(a, p_toggle, 20);
+	report(a, none, 20);
+	ms(200);
+	report(a, p_a, 20);
+	CHECK(WAIT(key(rcu, KEY_ENTER), 2000) && !key(fd, BTN_A), "an assigned button switches to the remote");
+	report(a, p_toggle, 20);
+	report(a, none, 20);
+	ms(200);
+	report(a, p_a, 20);
+	CHECK(WAIT(key(fd, BTN_A), 2000) && !key(rcu, KEY_ENTER), "and back");
+	report(a, none, 20);
+	close(rcu);
 
 	/* --- controller test */
 	report(a, press, 20);
@@ -651,7 +740,7 @@ int main(int argc, char **argv)
 		CHECK(rest == (ids[i].tmax == 255 ? 128 : 0), "  stick centred before any input (%d)", rest);
 		report(a, left, 20);
 		CHECK(WAIT(key(fd, ids[i].west), 2000), "  left face button");
-		CHECK(key(fd, BTN_TL2) == (i < 3) && ax(fd, ABS_Z) == ids[i].tmax, "  left trigger");
+		CHECK(WAIT(key(fd, BTN_TL2) == (i < 3) && ax(fd, ABS_Z) == ids[i].tmax, 2000), "  left trigger");
 		if (i < 3)
 			CHECK(strstr(output(argv[1], "test 0"), "\"buttons\":[0,0,100,0,0,0,100,"), "  controller test");
 		if (i < 3)

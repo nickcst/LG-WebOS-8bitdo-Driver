@@ -35,6 +35,7 @@ cp -r install.sh uninstall.sh 8bitdo-start bin tests $R/repo/
 mkdir -p $R/usr/bin
 cat > $R/usr/bin/luna-send <<'LUNA'
 #!/bin/sh
+case "$*" in *registerRemoteKeyboard*) touch /tmp/ime; exec tail -n 1 -f /tmp/ime ;; esac
 echo "$*" >> /tmp/luna
 case "$*" in
 *launchDefaultApp*) [ -e /tmp/luna-no-default ] &&
@@ -48,6 +49,7 @@ cat > $R/init <<'INIT'
 /bin/busybox --install -s /bin
 export PATH=/bin
 mount -t proc p /proc; mount -t sysfs s /sys; mount -t devtmpfs d /dev
+mkdir -p /dev/pts; mount -t devpts p /dev/pts
 for m in vhci-hcd usbhid hid-generic; do modprobe $m; done
 read -r line < /proc/cmdline
 bin=${line##*drv=}

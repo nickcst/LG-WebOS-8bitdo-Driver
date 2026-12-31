@@ -319,6 +319,7 @@
   function targetName(t) {
     var own = LABELS[set.pad] || {};
     if (t === 'none') return 'Nothing';
+    if (t === 'remote') return 'TV remote on/off';
     return own[t] || BUTTONS[indexOf(BUTTONS, t)][1];
   }
 
@@ -544,6 +545,7 @@
     var list = BUTTONS.map(function (b) { return [b[0], targetName(b[0])]; });
     list.push(['none', 'Nothing']);
     list.push(['reset', standard ? 'Standard' : 'Not set']);
+    list.push(['remote', targetName('remote')]);
     listDialog(name + ' acts as', '', list, 4, function (to) {
       if (m >= 0) set.maps.splice(m, 1);
       if (to !== 'reset') set.maps.push({ from: from, to: to });

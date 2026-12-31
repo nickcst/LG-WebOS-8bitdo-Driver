@@ -20,6 +20,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <pty.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -82,6 +83,7 @@ struct guide {
 };
 static struct guide opt_guide, opt_guide_hold;
 static int opt_rumble = 100;    /* strength in percent, 0 = not offered to apps */
+static int opt_keyboard = 1;    /* act as the TV remote while the on-screen keyboard is open */
 static int opt_deadzone;        /* percent of the stick's travel */
 static struct { unsigned vid, pid; } extra_ids[MAX_EXTRA_IDS];
 static int n_extra_ids;
@@ -380,7 +382,8 @@ struct source {
 	char kind;              /* 'x', 'k' or 'r', or 'b' for a standard button */
 	uint16_t pos;           /* byte * 8 + bit, key code, or index in BUTTONS */
 };
-static struct { struct source from; int to; } maps[MAX_MAPS];     /* to: in BUTTONS, or -1 */
+static struct { struct source from; int to; } maps[MAX_MAPS];     /* to: in BUTTONS, -1 for nothing, or TO_REMOTE */
+#define TO_REMOTE (-2)          /* switch between controller and TV remote */
 static int n_maps;
 static uint32_t remapped;       /* bit per BUTTONS entry: it is the source of a map */
 #define XINPUT_LEN 20
@@ -434,6 +437,15 @@ struct pad {
 	int64_t guide_sent;
 	uint32_t mapped;        /* which entries of maps[] are pressed */
 	uint8_t spare[XINPUT_LEN];      /* last report's spare bits */
+
+	/* acting as the TV remote */
+	int remote;             /* it is now */
+	int remote_toggled;     /* the other way round than the TV's keyboard asks for */
+	int toggle_held;
+	unsigned remote_sent;   /* bit per REMOTE_KEYS entry that is pressed */
+	unsigned remote_wait;   /* held since before the switch: ignored until released */
+	uint8_t pad_wait[N_STATE];      /* the same for the other direction */
+	int64_t remote_next;    /* when a held arrow repeats */
 
 	/* D-input */
 	struct input_absinfo abs[ABS_CNT];
@@ -707,6 +719,153 @@ static void dead_zone(int *x, int *y)
 #undef CLAMP16
 }
 
+/* ---- TV remote. LG's on-screen keyboard ignores controllers, so while it is open the D-pad or
+ * left stick, A and B act as the remote's arrows, OK and Back. They are written to the TV's own
+ * remote control device: a new keyboard device could make the TV hide its on-screen one. */
+enum { RC_UP, RC_DOWN, RC_LEFT, RC_RIGHT, RC_OK, RC_BACK, N_REMOTE };
+#define RC_ARROWS (1u << RC_UP | 1u << RC_DOWN | 1u << RC_LEFT | 1u << RC_RIGHT)
+static const uint16_t REMOTE_KEYS[N_REMOTE] = { KEY_UP, KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_ENTER, 412 };
+static int keyboard_open, remote_fd = -1, remote_repeats;
+
+static int remote_open(void)
+{
+	static int64_t retry;
+	struct dirent **ents;
+	char dir[96], node[64], name[64];
+	unsigned rep[2] = { 0, 0 };
+	int n, i;
+
+	if (remote_fd >= 0)
+		return 1;
+	if (now_ms() < retry)
+		return 0;
+	retry = now_ms() + 5000;
+	n = scandir("/sys/class/input", &ents, NULL, versionsort);
+	for (i = 0; i < n; free(ents[i++])) {
+		if (remote_fd >= 0 || strncmp(ents[i]->d_name, "event", 5))
+			continue;
+		snprintf(dir, sizeof dir, "/sys/class/input/%.31s/device", ents[i]->d_name);
+		if (sysread(dir, "name", name, sizeof name) || strcmp(name, "LGE RCU"))
+			continue;
+		snprintf(dir, sizeof dir, "/sys/class/input/%.31s", ents[i]->d_name);
+		snprintf(node, sizeof node, "/dev/input/%.31s", ents[i]->d_name);
+		remote_fd = open_node(node, sysdev(dir), "remote", O_WRONLY | O_NONBLOCK);
+	}
+	if (n >= 0)
+		free(ents);
+	if (remote_fd < 0) {
+		logmsg("the TV's remote control device was not found");
+		return 0;
+	}
+	/* does the kernel repeat its held keys? */
+	remote_repeats = !ioctl(remote_fd, EVIOCGREP, rep) && rep[0];
+	return 1;
+}
+
+static void remote_send(unsigned keys, int value)
+{
+	struct event ev[N_REMOTE + 1];
+	int i, n = 0;
+
+	memset(ev, 0, sizeof ev);
+	for (i = 0; i < N_REMOTE; i++) {
+		if (!(keys >> i & 1))
+			continue;
+		ev[n].type = EV_KEY;
+		ev[n].code = REMOTE_KEYS[i];
+		ev[n++].value = value;
+	}
+	if (!n++ || remote_fd < 0)
+		return;
+	if (write(remote_fd, ev, n * sizeof *ev) < 0) {
+		logmsg("remote control device: %s", strerror(errno));
+		close(remote_fd);
+		remote_fd = -1;
+	}
+}
+
+/* Which remote keys the controller's buttons stand for. */
+static unsigned remote_keys(const struct pad *p, const int *out)
+{
+	int x = out[A_X], y = out[A_Y], ax = abs(x), ay = abs(y);
+	unsigned keys = 0;
+
+	if (ax > ay ? ax > (p->remote_sent & RC_ARROWS ? 12000 : 18000) :
+		      ay > (p->remote_sent & RC_ARROWS ? 12000 : 18000)) {
+		if (ax > ay)
+			keys = 1u << (x < 0 ? RC_LEFT : RC_RIGHT);
+		else
+			keys = 1u << (y < 0 ? RC_UP : RC_DOWN);
+	}
+	if (out[A_HX])
+		keys |= 1u << (out[A_HX] < 0 ? RC_LEFT : RC_RIGHT);
+	if (out[A_HY])
+		keys |= 1u << (out[A_HY] < 0 ? RC_UP : RC_DOWN);
+	return keys | (out[K_A] ? 1u << RC_OK : 0) | (out[K_B] ? 1u << RC_BACK : 0);
+}
+
+/* Send out[] to the TV as remote keys, if that is wanted now, and take it away from the pad. A
+ * button held during the switch does nothing more until it is released: the B that closes the
+ * keyboard must not also go back in the app. */
+static void remote_update(struct pad *p, int *out)
+{
+	int i, v, toggle = 0, on;
+	unsigned keys;
+
+	for (i = 0; i < n_maps; i++) {
+		if (maps[i].to != TO_REMOTE)
+			continue;
+		v = p->mapped >> i & 1;
+		if (maps[i].from.kind == 'b') {
+			v = button_state(p, maps[i].from.pos);
+			if (BUTTONS[maps[i].from.pos].value == 255)
+				v = v >= TRIGGER_KEY_AT;
+		}
+		toggle |= v;
+	}
+	if (toggle && !p->toggle_held)
+		p->remote_toggled ^= 1;
+	p->toggle_held = toggle;
+	on = keyboard_open ^ p->remote_toggled;
+	if (!on && !p->remote && !p->remote_sent) {
+		keys = 0;
+	} else {
+		on = on && remote_open();
+		keys = remote_keys(p, out);
+	}
+	if (on != p->remote) {
+		logmsg("player %d: acts as %s", p->player, on ? "the TV remote" : "a controller");
+		p->remote_wait = on ? keys : 0;
+		for (i = 0; i < N_STATE; i++)
+			p->pad_wait[i] = !on && out[i] && i != K_MODE && (i < A_X || i > A_RY);
+		p->remote = on;
+	}
+	if (!on)
+		keys = 0;
+	p->remote_wait &= keys;
+	keys &= ~p->remote_wait;
+	if (keys != p->remote_sent) {
+		remote_send(p->remote_sent & ~keys, 0);
+		remote_send(keys & ~p->remote_sent, 1);
+		p->remote_sent = keys;
+		p->remote_next = now_ms() + 400;
+	}
+	for (i = 0; i < N_STATE; i++) {
+		if (!out[i])
+			p->pad_wait[i] = 0;
+		if (p->pad_wait[i] || (on && i != K_MODE))
+			out[i] = 0;
+	}
+}
+
+static void remote_repeat(struct pad *p, int64_t now)
+{
+	if (!(p->remote_sent & RC_ARROWS) || remote_repeats || now < p->remote_next)
+		return;
+	remote_send(p->remote_sent & RC_ARROWS, 2);
+	p->remote_next = now + 110;
+}
+
 /* Publish whatever changed since the last call. */
 static void pad_flush(struct pad *p)
 {
@@ -720,6 +879,7 @@ static void pad_flush(struct pad *p)
 		dead_zone(&out[A_X], &out[A_Y]);
 		dead_zone(&out[A_RX], &out[A_RY]);
 	}
+	remote_update(p, out);
 	memset(ev, 0, sizeof ev);
 	for (i = 0; i < N_STATE; i++) {
 		int trigger = i == A_Z || i == A_RZ;
@@ -1567,6 +1727,92 @@ static void on_signal(int sig)
 
 static void reload(void);
 
+/* ------------------------------------------------------------------ on-screen keyboard */
+
+static int ime_fd = -1;         /* what the TV reports about it, through luna-send */
+static pid_t ime_pid;
+static int64_t ime_retry;
+
+static void set_keyboard(int open)
+{
+	int i;
+
+	if (open == keyboard_open)
+		return;
+	keyboard_open = open;
+	logmsg("the TV's keyboard is %s", open ? "open" : "closed");
+	for (i = 0; i < MAX_PADS; i++) {
+		pads[i].remote_toggled = 0;
+		if (pads[i].ufd >= 0)
+			pad_flush(&pads[i]);
+	}
+}
+
+static void ime_stop(void)
+{
+	if (ime_fd < 0)
+		return;
+	close(ime_fd);
+	kill(ime_pid, SIGTERM);
+	ime_fd = -1;
+	set_keyboard(0);
+}
+
+/* A terminal instead of a pipe, so that luna-send does not hold back its output, and so that it
+ * ends together with the driver. */
+static void ime_start(void)
+{
+	ime_retry = now_ms() + 30000;
+	ime_pid = forkpty(&ime_fd, NULL, NULL, NULL);
+	if (ime_pid < 0) {
+		static int complained;
+		if (!complained++)
+			logmsg("cannot watch the TV's keyboard: %s", strerror(errno));
+		ime_fd = -1;
+		return;
+	}
+	if (!ime_pid) {
+		signal(SIGCHLD, SIG_DFL);
+		signal(SIGPIPE, SIG_DFL);
+		execl("/bin/sh", "sh", "-c", "PATH=$PATH:/usr/bin:/usr/sbin:/bin\n"
+		      "exec luna-send -i luna://com.webos.service.ime/registerRemoteKeyboard "
+		      "'{\"subscribe\":true}'", (char *)NULL);
+		_exit(127);
+	}
+	fcntl(ime_fd, F_SETFD, FD_CLOEXEC);
+	fcntl(ime_fd, F_SETFL, O_NONBLOCK);
+}
+
+/* Each message is one line with "currentWidget":{"focus":true or false,...} */
+static void ime_read(void)
+{
+	static char line[4096];
+	static size_t len;
+	static int complained;
+	char b[512], *f;
+	int n, i;
+
+	while ((n = read(ime_fd, b, sizeof b)) > 0) {
+		for (i = 0; i < n; i++) {
+			if (b[i] != '\n') {
+				if (b[i] != ' ' && b[i] != '\r' && len < sizeof line - 1)
+					line[len++] = b[i];
+				continue;
+			}
+			line[len] = 0;
+			len = 0;
+			if ((f = strstr(line, "\"focus\":")))
+				set_keyboard(!strncmp(f + 8, "true", 4));
+			else if (complained++ < 5)
+				logmsg("keyboard service: %.200s", line);
+		}
+	}
+	if (n < 0 && (errno == EAGAIN || errno == EINTR))
+		return;
+	len = 0;
+	ime_stop();
+}
+
 static int run(void)
 {
 	int lock, uev, i;
@@ -1594,7 +1840,7 @@ static int run(void)
 	logmsg("8bitdo-driver %s started", VERSION);
 
 	while (!stopping) {
-		struct pollfd pfd[1 + 3 * MAX_PADS];
+		struct pollfd pfd[2 + 3 * MAX_PADS];
 		int64_t now = now_ms();
 		int timeout = SCAN_MS, n;
 
@@ -1607,7 +1853,12 @@ static int run(void)
 			scan();
 			next_scan = now_ms() + SCAN_MS;
 		}
+		if (!opt_keyboard)
+			ime_stop();
+		else if (ime_fd < 0 && now >= ime_retry)
+			ime_start();
 		pfd[0] = (struct pollfd){ .fd = uev, .events = POLLIN };
+		pfd[1 + 3 * MAX_PADS] = (struct pollfd){ .fd = ime_fd, .events = POLLIN };
 		for (i = 0; i < MAX_PADS; i++) {
 			struct pad *p = &pads[i];
 			now = now_ms();
@@ -1619,6 +1870,10 @@ static int run(void)
 				detach(p), p->dead = 0;
 			if (p->ufd >= 0 && p->expires && now >= p->expires)
 				pad_destroy(p);
+			if (p->remote_sent & RC_ARROWS) {
+				remote_repeat(p, now);
+				timeout = timeout < 20 ? timeout : 20;
+			}
 			if (p->guide_held || p->guide_sent) {
 				pad_flush(p);
 				timeout = timeout < 20 ? timeout : 20;
@@ -1637,7 +1892,7 @@ static int run(void)
 						timeout = timeout < 10 ? timeout : 10;
 			}
 		}
-		n = poll(pfd, 1 + 3 * MAX_PADS, timeout);
+		n = poll(pfd, 2 + 3 * MAX_PADS, timeout);
 		if (n <= 0)
 			continue;
 		if (pfd[0].revents) {
@@ -1645,6 +1900,8 @@ static int run(void)
 				;
 			next_scan = 0;
 		}
+		if (pfd[1 + 3 * MAX_PADS].revents)
+			ime_read();
 		for (i = 0; i < MAX_PADS; i++) {
 			struct pad *p = &pads[i];
 			if (pfd[1 + 3 * i].revents) {
@@ -1662,6 +1919,7 @@ static int run(void)
 				pad_requests(p);
 		}
 	}
+	ime_stop();
 	for (i = 0; i < MAX_PADS; i++) {
 		detach(&pads[i]);
 		pad_destroy(&pads[i]);
@@ -2002,11 +2260,13 @@ static void usage(void)
 	      "                    app, button:NAME: act as that button (see --map), off: nothing\n"
 	      "  --guide-hold ACTION  the same for a long press; pass sends it to the app in use\n"
 	      "  --map FROM:TO     make button FROM act as TO; repeatable. Buttons: a b x y lb rb lt rt back\n"
-	      "                    start guide l3 r3 up down left right. TO can also be none. For an extra\n"
+	      "                    start guide l3 r3 up down left right. TO can also be none, or remote: switch\n"
+	      "                    between controller and TV remote. For an extra\n"
 	      "                    button (L4, R4, paddle), FROM is the name the log shows when it is\n"
 	      "                    pressed, e.g. x14.0, k132 or r10.0\n"
 	      "  --home-button     same as --guide home\n"
 	      "  --no-rumble       same as --rumble 0\n"
+	      "  --no-keyboard     do not act as the TV remote while the on-screen keyboard is open\n"
 	      "  --no-dinput       leave adapters in D-input mode alone\n"
 	      "  --version\n", stderr);
 }
@@ -2058,7 +2318,9 @@ static int add_map(const char *s)
 		return 0;
 	to++;
 	maps[n_maps].to = find_button(to, strlen(to));
-	if (maps[n_maps].to < 0 && strcmp(to, "none"))
+	if (!strcmp(to, "remote"))
+		maps[n_maps].to = TO_REMOTE;
+	else if (maps[n_maps].to < 0 && strcmp(to, "none"))
 		return 0;
 	maps[n_maps++].from = from;
 	if (from.kind == 'b')
@@ -2092,7 +2354,7 @@ static int parse_options(int argc, char **argv)
 
 	verbose = opt_all = opt_swap = opt_deadzone = n_extra_ids = n_maps = 0;
 	remapped = 0;
-	opt_dinput = 1;
+	opt_dinput = opt_keyboard = 1;
 	opt_rumble = 100;
 	opt_guide.kind = opt_guide_hold.kind = GUIDE_PASS;
 	identity = IDENTITIES;
@@ -2124,6 +2386,8 @@ static int parse_options(int argc, char **argv)
 			opt_rumble = 0;
 		} else if (!strcmp(a, "--no-dinput")) {
 			opt_dinput = 0;
+		} else if (!strcmp(a, "--no-keyboard")) {
+			opt_keyboard = 0;
 		} else if (!strcmp(a, "--id") && i + 1 < argc && n_extra_ids < MAX_EXTRA_IDS &&
 			   sscanf(argv[i + 1], "%4x:%4x", &extra_ids[n_extra_ids].vid,
 				  &extra_ids[n_extra_ids].pid) == 2) {
