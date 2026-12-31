@@ -35,6 +35,10 @@ cp -r install.sh uninstall.sh 8bitdo-start bin tests $R/repo/
 mkdir -p $R/usr/bin
 cat > $R/usr/bin/luna-send <<'LUNA'
 #!/bin/sh
+case "$*" in *registerRemoteKeyboard*) touch /tmp/ime; exec tail -n 1 -f /tmp/ime ;;
+*getForegroundAppInfo*) touch /tmp/front; exec tail -n 1 -f /tmp/front ;;
+*defaultApps*) touch /tmp/home; exec tail -n 1 -f /tmp/home ;;
+*getPowerState*) touch /tmp/power; exec tail -n 1 -f /tmp/power ;; esac
 echo "$*" >> /tmp/luna
 case "$*" in
 *launchDefaultApp*) [ -e /tmp/luna-no-default ] &&
@@ -48,28 +52,33 @@ cat > $R/init <<'INIT'
 /bin/busybox --install -s /bin
 export PATH=/bin
 mount -t proc p /proc; mount -t sysfs s /sys; mount -t devtmpfs d /dev
+mkdir -p /dev/pts; mount -t devpts p /dev/pts
 for m in vhci-hcd usbhid hid-generic; do modprobe $m; done
 read -r line < /proc/cmdline
 bin=${line##*drv=}
-e2e /bin/$bin
-sh /repo/tests/install-test.sh
+case $line in
+*part=main*) e2e /bin/$bin ;;
+*) e2e /bin/$bin tv; sh /repo/tests/install-test.sh ;;
+esac
 poweroff -f
 INIT
 chmod +x $R/init
 (cd $R && find . | cpio -o -H newc --quiet | gzip -1) > "$B/initramfs.gz"
 
-for arch in armv7 aarch64; do
+for arch in armv7 aarch64; do for part in main tv; do
 	timeout 280 qemu-system-aarch64 -M virt -cpu cortex-a57 -smp 2 -m 512 -nographic -no-reboot \
 		-kernel "$(find "$KROOT/boot" -name 'vmlinuz*')" -initrd $B/initramfs.gz \
-		-append "console=ttyAMA0 quiet loglevel=3 rdinit=/init drv=8bitdo-driver-$arch" \
-		> $B/e2e-$arch.log 2>&1 < /dev/null &
-done
+		-append "console=ttyAMA0 quiet loglevel=3 rdinit=/init part=$part drv=8bitdo-driver-$arch" \
+		> $B/$part-$arch.log 2>&1 < /dev/null &
+done; done
 wait
 rc=0
-for arch in armv7 aarch64; do
-	echo "== $arch: $(grep -a '^E2E' $B/e2e-$arch.log || echo 'did not finish')"
-	grep -a '^INSTALL' $B/e2e-$arch.log || true
-	grep -a '^FAIL' $B/e2e-$arch.log || true
-	grep -aq '^E2E PASSED' $B/e2e-$arch.log && grep -aq '^INSTALL PASSED' $B/e2e-$arch.log || rc=1
-done
+for arch in armv7 aarch64; do for part in main tv; do
+	L=$B/$part-$arch.log
+	echo "== $arch, $part: $(grep -a '^E2E' $L || echo 'did not finish')"
+	grep -a '^INSTALL' $L || true
+	grep -a '^FAIL' $L || true
+	grep -aq '^E2E PASSED' $L || rc=1
+	[ $part = main ] || grep -aq '^INSTALL PASSED' $L || rc=1
+done; done
 exit $rc

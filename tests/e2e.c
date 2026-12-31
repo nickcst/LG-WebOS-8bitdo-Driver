@@ -25,6 +25,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <linux/input.h>
+#include <linux/uinput.h>
 
 #define VHCI "/sys/devices/platform/vhci_hcd.0/"
 #define MAXQ 64
@@ -253,8 +254,11 @@ static struct emu *plug(int port, uint16_t vid, uint16_t pid, const char *produc
 	e->sock = sv[1];
 	pthread_create(&e->thr, NULL, emu_main, e);
 	snprintf(b, sizeof b, "%d %d %d %d", port, sv[0], (1 << 16) | (port + 2), 2);
-	if (wr(VHCI "attach", b))
-		perror("vhci attach"), exit(3);
+	for (int i = 0; wr(VHCI "attach", b); i++) {    /* a port takes a moment to become free */
+		if (i == 30)
+			perror("vhci attach"), exit(3);
+		usleep(100000);
+	}
 	close(sv[0]);
 	return e;
 }
@@ -292,7 +296,8 @@ static int64_t clock_ms(void)
 }
 
 #define WAIT(cond, tmo) ({ int64_t end_ = clock_ms() + (tmo); int r_; \
-	while (!(r_ = !!(cond)) && clock_ms() < end_) ms(20); r_; })
+	while (!(r_ = !!(cond)) && clock_ms() < end_) ms(20); \
+	ms(20); /* the other changes of the same report */ r_; })
 
 /* The driver's virtual pads, oldest first. */
 static int list_pads(char out[][32], int max)
@@ -430,6 +435,248 @@ static int driver_of(const char *want)
 	return n > 0 && strstr(b, want) != NULL;
 }
 
+/* The TV's own remote control device. */
+static int plug_rcu(void)
+{
+	struct uinput_setup s = { .name = "LGE RCU" };
+	struct dirent **d;
+	static int fd = -1;             /* stays plugged in, like the real one */
+	int ev = -1, n, i;
+	static const int keys[] = { KEY_UP, KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_ENTER, 412, KEY_VOLUMEUP, KEY_VOLUMEDOWN,
+		KEY_MUTE, KEY_POWER };
+
+	if (fd < 0) {
+		fd = open("/dev/uinput", O_RDWR);
+		ioctl(fd, UI_SET_EVBIT, EV_KEY);
+		for (i = 0; i < 10; i++)
+			ioctl(fd, UI_SET_KEYBIT, keys[i]);
+		if (ioctl(fd, UI_DEV_SETUP, &s) || ioctl(fd, UI_DEV_CREATE))
+			return -1;
+	}
+	ms(300);
+	n = scandir("/sys/class/input", &d, NULL, versionsort);
+	for (i = 0; i < n; i++) {
+		char p[300];
+		snprintf(p, sizeof p, "/sys/class/input/%.200s/device/name", d[i]->d_name);
+		if (!strncmp(d[i]->d_name, "event", 5) && file_has(p, "LGE RCU")) {
+			snprintf(p, sizeof p, "/dev/input/%.200s", d[i]->d_name);
+			ev = open(p, O_RDONLY | O_NONBLOCK);
+		}
+		free(d[i]);
+	}
+	free(d);
+	return ev;
+}
+
+static int count(int fd, int code, int value)
+{
+	struct input_event e;
+	int n = 0;
+
+	while (read(fd, &e, sizeof e) > 0)
+		n += e.type == EV_KEY && e.code == code && e.value == value;
+	return n;
+}
+
+static void tv_power(const char *state)
+{
+	FILE *f = fopen("/tmp/power", "a");
+
+	fprintf(f, "{\"returnValue\":true,\"state\":\"%s\"}\n", state);
+	fclose(f);
+}
+
+static void tell(const char *file, const char *line)
+{
+	FILE *f = fopen(file, "a");
+
+	fprintf(f, "%s\n", line);
+	fclose(f);
+}
+
+/* Volume buttons, and the TV following the controller. rcu is the TV's remote control device. */
+static void test_tv(const char *bin)
+{
+	static const uint8_t none[20] = { 0, 20 }, home[20] = { 0, 20, 0, 4 }, lb[20] = { 0, 20, 0, 1 }, rb[20] = { 0, 20, 0, 2 },
+		x[20] = { 0, 20, 0, 0x40 };
+	int rcu = plug_rcu(), fd, st;
+	char waker[128] = "", root[128] = "";
+	struct emu *e;
+	pid_t drv;
+
+	remove("/tmp/luna");
+	tv_power("Active Standby");
+	drv = start(bin, "run", "--usb-wake --power-off --map lb:volup --map rb:mute --map x:voldown");
+	/* a controller that is on already when the adapter shows up */
+	e = plug(3, 0x2dc8, 0x310b, "8BitDo Ultimate 2 Wireless", 0, 0x81, 0x02);
+	CHECK(WAIT(npads() == 1 && e->awake, 6000), "controller without a waiting adapter before it");
+	ms(2500);
+	CHECK(!count(rcu, KEY_POWER, 1), "does not turn the TV on");
+	/* find the emulated adapter's hub */
+	for (int i = 1; i < 9 && !root[0]; i++) {
+		char p[128];
+		snprintf(p, sizeof p, "/sys/bus/usb/devices/%d-4/idProduct", i);
+		if (!file_has(p, "310b"))
+			continue;
+		snprintf(waker, sizeof waker, "/sys/bus/usb/devices/%d-4/power/wakeup", i);
+		snprintf(root, sizeof root, "/sys/bus/usb/devices/usb%d/power/wakeup", i);
+	}
+	CHECK(file_has(root, "disabled"), "an adapter with a controller may not wake the TV");
+	fd = open_pad(0);
+	report(e, lb, 20);
+	CHECK(WAIT(key(rcu, KEY_VOLUMEUP), 2000) && !key(fd, BTN_TL), "volume up");
+	ms(900);
+	CHECK(count(rcu, KEY_VOLUMEUP, 2) >= 3, "repeats while held");
+	report(e, rb, 20);
+	CHECK(WAIT(key(rcu, KEY_MUTE), 2000) && !key(rcu, KEY_VOLUMEUP), "mute");
+	report(e, x, 20);
+	CHECK(WAIT(key(rcu, KEY_VOLUMEDOWN), 2000) && !key(rcu, KEY_MUTE), "volume down");
+	report(e, none, 20);
+	CHECK(WAIT(!key(rcu, KEY_VOLUMEDOWN), 2000), "released");
+	close(fd);
+
+	/* going idle */
+	tv_power("Active");
+	ms(1500);
+	unplug(e);
+	e = plug(3, 0x2dc8, 0x301c, "IDLE", 1, 0x81, 0);
+	ms(7000);
+	CHECK(!luna_calls("powerOff"), "a controller that goes idle leaves the TV on");
+	CHECK(file_has(waker, "enabled") && file_has(root, "enabled"), "the waiting adapter may wake the TV");
+	struct emu *e2 = plug(1, 0x2dc8, 0x301c, "IDLE", 1, 0x81, 0);
+	char waker2[128];
+	snprintf(waker2, sizeof waker2, "%s", waker);
+	strstr(waker2, "-4/")[1] = '2';
+	CHECK(WAIT(file_has(waker2, "enabled"), 5000) && file_has(waker, "enabled"), "and so may a second one");
+
+	/* turned on while the TV is in standby */
+	tv_power("Active Standby");
+	ms(1500);
+	count(rcu, 0, 0);
+	unplug(e);
+	e = plug(3, 0x2dc8, 0x310b, "8BitDo Ultimate 2 Wireless", 0, 0x81, 0x02);
+	CHECK(WAIT(luna_calls("power/powerOn") == 1, 6000) && !key(rcu, KEY_POWER), "turning a controller on turns the TV on");
+	CHECK(WAIT(key(rcu, KEY_POWER), 6000), "if that does not help, with the power key");
+	CHECK(WAIT(!key(rcu, KEY_POWER), 1000), "once");
+	CHECK(file_has(root, "disabled") && file_has(waker2, "disabled"), "and no adapter may wake the TV now");
+	unplug(e2);
+	tv_power("Active");
+	ms(1500);
+
+	/* turned off by hand */
+	report(e, home, 20);
+	ms(2600);
+	unplug(e);
+	e = plug(3, 0x2dc8, 0x301c, "IDLE", 1, 0x81, 0);
+	CHECK(WAIT(luna_calls("powerOff") == 1, 2000), "holding Home until the controller is off turns the TV off");
+	tv_power("Active Standby");
+	count(rcu, 0, 0);
+	ms(5500);
+	CHECK(!count(rcu, KEY_POWER, 1) && luna_calls("power/powerOn") == 1, "and nothing turns it on again");
+
+	/* on again, and this time the TV does what it is told */
+	unplug(e);
+	e = plug(3, 0x2dc8, 0x310b, "8BitDo Ultimate 2 Wireless", 0, 0x81, 0x02);
+	CHECK(WAIT(luna_calls("power/powerOn") == 2, 6000), "turned on again with the controller");
+	tv_power("Active");
+	ms(5500);
+	CHECK(!count(rcu, KEY_POWER, 1), "without the power key, which would turn it off");
+
+	/* an adapter that does not show that it waits, and a quick hand */
+	report(e, home, 20);
+	ms(2600);
+	unplug(e);
+	CHECK(WAIT(luna_calls("powerOff") == 2, 2000), "turned off by hand again");
+	tv_power("Active Standby");
+	ms(1500);
+	e = plug(3, 0x2dc8, 0x310b, "8BitDo Ultimate 2 Wireless", 0, 0x81, 0x02);
+	CHECK(WAIT(luna_calls("power/powerOn") == 3, 3000), "and on after two seconds");
+	tv_power("Active");
+	ms(1500);
+	/* the remote turns the TV off, and its USB port loses power for a moment */
+	tv_power("Active Standby");
+	unplug(e);
+	ms(1500);
+	e = plug(3, 0x2dc8, 0x310b, "8BitDo Ultimate 2 Wireless", 0, 0x81, 0x02);
+	ms(4500);
+	CHECK(luna_calls("power/powerOn") == 3 && !count(rcu, KEY_POWER, 1), "a port that is switched off and on leaves the TV off");
+	tv_power("Active");
+	ms(1500);
+
+	/* the Home screen, LG's and one's own */
+	static const uint8_t p_a[20] = { 0, 20, 0, 0x10 };
+	WAIT(npads() == 1, 3000);
+	close(fd);
+	fd = open_pad(0);
+	tell("/tmp/front", "{\"subscribed\":true,\"appId\":\"com.example.game\",\"returnValue\":true,\"windowId\":\"\"}");
+	ms(1500);
+	report(e, p_a, 20);
+	CHECK(WAIT(key(fd, BTN_A), 2000) && !key(rcu, KEY_ENTER), "a controller in an app");
+	tell("/tmp/front", "{\"appId\":\"com.webos.app.home\",\"returnValue\":true}");
+	CHECK(WAIT(!key(fd, BTN_A), 5000) && !key(rcu, KEY_ENTER), "Home opens: the held A does nothing there");
+	report(e, none, 20);
+	ms(100);
+	report(e, p_a, 20);
+	CHECK(WAIT(key(rcu, KEY_ENTER), 2000) && !key(fd, BTN_A), "A is OK on Home");
+	report(e, none, 20);
+	tell("/tmp/front", "{\"appId\":\"com.example.home\",\"returnValue\":true}");
+	ms(1500);
+	report(e, p_a, 20);
+	CHECK(WAIT(key(fd, BTN_A), 2000) && !key(rcu, KEY_ENTER), "any other app gets the controller");
+	report(e, none, 20);
+	tell("/tmp/home", "{\"settings\":{\"defaultApps\":{\"browser\":\"x\",\"home\":\"com.example.home\"}},\"returnValue\":true}");
+	ms(1500);
+	report(e, p_a, 20);
+	CHECK(WAIT(key(rcu, KEY_ENTER), 2000) && !key(fd, BTN_A), "unless it is the chosen Home");
+	report(e, none, 20);
+
+	/* the TV was off, and its services do not remember the driver */
+	tv_power("Active Standby");
+	ms(1500);
+	remove("/tmp/front");
+	tell("/tmp/front", "{\"appId\":\"com.example.game\",\"returnValue\":true}");
+	tv_power("Active");
+	ms(4000);
+	report(e, p_a, 20);
+	CHECK(WAIT(key(fd, BTN_A), 2000) && !key(rcu, KEY_ENTER), "asks again after the TV was off");
+	report(e, none, 20);
+	ms(200);
+	unplug(e);
+	kill(drv, SIGTERM);
+	waitpid(drv, &st, 0);
+
+	remove("/tmp/luna");
+	drv = start(bin, "run", "--no-home-remote");
+	e = plug(3, 0x2dc8, 0x310b, "8BitDo Ultimate 2 Wireless", 0, 0x81, 0x02);
+	CHECK(WAIT(npads() == 1 && e->awake, 6000), "without the remote on Home");
+	close(fd);
+	fd = open_pad(0);
+	ms(1500);
+	report(e, p_a, 20);
+	CHECK(WAIT(key(fd, BTN_A), 2000) && !key(rcu, KEY_ENTER), "Home gets the controller");
+	close(fd);
+	unplug(e);
+	kill(drv, SIGTERM);
+	waitpid(drv, &st, 0);
+	close(rcu);
+}
+
+/* What the luna-send stand-in reports about the on-screen keyboard. */
+static void keyboard(const char *focus)
+{
+	FILE *f = fopen("/tmp/ime", "a");
+
+	fprintf(f, "{\"currentWidget\":{\"focus\":%s},\"focusChanged\":true,\"subscribed\":true}\n", focus);
+	fclose(f);
+}
+
+static int finish(void)
+{
+	printf("E2E %s (%d failures)\n", failures ? "FAILED" : "PASSED", failures);
+	return !!failures;
+}
+
+/* e2e DRIVER [tv]: with "tv", only what concerns volume and power */
 int main(int argc, char **argv)
 {
 	static const uint8_t press[20] = { 0, 20, 0x01 | 0x10, 0x10 | 0x01, 200, 7,
@@ -441,6 +688,10 @@ int main(int argc, char **argv)
 
 	if (argc < 2)
 		return 2;
+	if (argc > 2) {
+		test_tv(argv[1]);
+		return finish();
+	}
 
 	/* --- X-input, on an ID and endpoints other than the well-known ones; no xpad loaded */
 	a = plug(0, 0x2dc8, 0x3106, "8BitDo Ultimate Wireless Controller", 0, 0x81, 0x02);
@@ -449,7 +700,7 @@ int main(int argc, char **argv)
 	ms(1500);
 	report(a, press, 20);
 	CHECK(!a->awake, "adapter is silent before the driver runs");
-	drv = start(argv[1], "run", "--verbose --map k13f:lb --map k132:x --map k135:y --map r10.0:l3 --map r10.1:r3");
+	drv = start(argv[1], "run", "--verbose --map x14.7:remote --map k13f:lb --map k132:x --map k135:y --map r10.0:l3 --map r10.1:r3");
 	CHECK(WAIT(npads() == 1, 5000), "virtual pad appears for 2dc8:3106");
 	CHECK(WAIT(a->awake, 3000), "adapter received the LED wake-up packet");
 	CHECK(a->led == 2 && a->caps >= 2, "LED is player 1, capability requests sent");
@@ -466,6 +717,57 @@ int main(int argc, char **argv)
 	CHECK(ax(fd, ABS_RX) == -32768 && ax(fd, ABS_RY) == 32767, "right stick left/down");
 	CHECK(ax(fd, ABS_Z) == 802 && ax(fd, ABS_RZ) == 28, "triggers");
 	CHECK(!b->awake && !c->awake, "IDLE adapter and other vendors' pads left alone");
+
+	/* --- on-screen keyboard: the controller becomes the TV remote */
+	static const uint8_t p_a[20] = { 0, 20, 0, 0x10 }, p_right[20] = { 0, 20, 0x08 }, p_b[20] = { 0, 20, 0, 0x20 },
+		p_stick[20] = { 0, 20, 0, 0, 0, 0, 0xff, 0x7f }, p_toggle[20] = { 0, 20, [14] = 0x80 };
+	report(a, none, 20);
+	CHECK(WAIT(!key(fd, BTN_A), 2000), "released");
+	int rcu = plug_rcu();
+	struct input_event ie;
+	report(a, p_a, 20);
+	CHECK(WAIT(key(fd, BTN_A), 2000) && !key(rcu, KEY_ENTER), "A opens a search field");
+	keyboard("true");
+	CHECK(WAIT(!key(fd, BTN_A), 5000) && !key(rcu, KEY_ENTER), "keyboard opens: the held A types nothing");
+	report(a, none, 20);
+	ms(100);
+	report(a, p_a, 20);
+	CHECK(WAIT(key(rcu, KEY_ENTER), 2000) && !key(fd, BTN_A), "A is OK on the remote");
+	while (read(rcu, &ie, sizeof ie) > 0) { }
+	report(a, p_right, 20);
+	CHECK(WAIT(key(rcu, KEY_RIGHT), 2000) && !key(rcu, KEY_ENTER) && !ax(fd, ABS_HAT0X), "D-pad is the arrows");
+	ms(1000);
+	int reps = 0;
+	while (read(rcu, &ie, sizeof ie) > 0)
+		reps += ie.type == EV_KEY && ie.code == KEY_RIGHT && ie.value == 2;
+	CHECK(reps >= 3 && reps <= 8, "a held arrow repeats (%d)", reps);
+	report(a, p_stick, 20);
+	report(a, none, 20);
+	CHECK(WAIT(!key(rcu, KEY_RIGHT), 2000), "arrow released");
+	report(a, p_stick, 20);
+	CHECK(WAIT(key(rcu, KEY_RIGHT), 2000) && !ax(fd, ABS_X), "so is the left stick");
+	report(a, guide, 20);
+	CHECK(WAIT(key(fd, BTN_MODE), 2000) && !key(rcu, KEY_RIGHT), "Guide stays Guide");
+	report(a, p_b, 20);
+	CHECK(WAIT(key(rcu, 412), 2000), "B is Back");
+	keyboard("false");
+	CHECK(WAIT(!key(rcu, 412), 5000) && !key(fd, BTN_B), "keyboard closes: the held B does nothing in the app");
+	report(a, none, 20);
+	ms(100);
+	report(a, p_b, 20);
+	CHECK(WAIT(key(fd, BTN_B), 2000) && !key(rcu, 412), "then it is a controller again");
+	report(a, p_toggle, 20);
+	report(a, none, 20);
+	ms(200);
+	report(a, p_a, 20);
+	CHECK(WAIT(key(rcu, KEY_ENTER), 2000) && !key(fd, BTN_A), "an assigned button switches to the remote");
+	report(a, p_toggle, 20);
+	report(a, none, 20);
+	ms(200);
+	report(a, p_a, 20);
+	CHECK(WAIT(key(fd, BTN_A), 2000) && !key(rcu, KEY_ENTER), "and back");
+	report(a, none, 20);
+	close(rcu);
 
 	/* --- controller test */
 	report(a, press, 20);
@@ -628,6 +930,14 @@ int main(int argc, char **argv)
 	report(a, press, 20);
 	CHECK(WAIT(key(fd, BTN_A), 2000) && ax(fd, ABS_Z) == 200, "input works");
 	CHECK(looks_like(fd, "Microsoft X-Box 360 pad", 0x028e, 255), "--x360 looks like an Xbox 360 pad");
+	report(a, none, 20);
+	/* what the kernel does when the TV wakes up */
+	wr("/sys/bus/usb/drivers/usbfs/unbind", "1-1:1.0");
+	wr("/sys/bus/usb/drivers/xpad/bind", "1-1:1.0");
+	CHECK(WAIT(driver_of("usbfs"), 8000), "takes the adapter back from xpad");
+	ms(1500);
+	report(a, press, 20);
+	CHECK(WAIT(key(fd, BTN_A), 3000), "and it still works, as the same pad");
 	close(fd);
 	kill(drv, SIGTERM);
 	waitpid(drv, &st, 0);
@@ -651,7 +961,7 @@ int main(int argc, char **argv)
 		CHECK(rest == (ids[i].tmax == 255 ? 128 : 0), "  stick centred before any input (%d)", rest);
 		report(a, left, 20);
 		CHECK(WAIT(key(fd, ids[i].west), 2000), "  left face button");
-		CHECK(key(fd, BTN_TL2) == (i < 3) && ax(fd, ABS_Z) == ids[i].tmax, "  left trigger");
+		CHECK(WAIT(key(fd, BTN_TL2) == (i < 3) && ax(fd, ABS_Z) == ids[i].tmax, 2000), "  left trigger");
 		if (i < 3)
 			CHECK(strstr(output(argv[1], "test 0"), "\"buttons\":[0,0,100,0,0,0,100,"), "  controller test");
 		if (i < 3)
@@ -874,6 +1184,6 @@ int main(int argc, char **argv)
 	kill(drv, SIGTERM);
 	waitpid(drv, &st, 0);
 
-	printf("E2E %s (%d failures)\n", failures ? "FAILED" : "PASSED", failures);
-	return !!failures;
+	unsetenv("OPTIONS_FILE");
+	return finish();
 }

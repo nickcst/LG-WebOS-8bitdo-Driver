@@ -20,6 +20,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <pty.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -82,6 +83,10 @@ struct guide {
 };
 static struct guide opt_guide, opt_guide_hold;
 static int opt_rumble = 100;    /* strength in percent, 0 = not offered to apps */
+static int opt_keyboard = 1;    /* act as the TV remote while the on-screen keyboard is open */
+static int opt_home_remote = 1; /* and while the Home screen is in front */
+static int opt_power_on, opt_power_off;        /* the TV follows the controller */
+static int opt_usb_wake;        /* the adapter may end the TV's sleep */
 static int opt_deadzone;        /* percent of the stick's travel */
 static struct { unsigned vid, pid; } extra_ids[MAX_EXTRA_IDS];
 static int n_extra_ids;
@@ -380,7 +385,9 @@ struct source {
 	char kind;              /* 'x', 'k' or 'r', or 'b' for a standard button */
 	uint16_t pos;           /* byte * 8 + bit, key code, or index in BUTTONS */
 };
-static struct { struct source from; int to; } maps[MAX_MAPS];     /* to: in BUTTONS, or -1 */
+static struct { struct source from; int to; } maps[MAX_MAPS];     /* to: in BUTTONS, -1 for nothing, or TO_... */
+#define TO_REMOTE (-2)          /* switch between controller and TV remote */
+#define TO_KEY (-3)             /* and below: press REMOTE_KEYS[RC_VOLUP + TO_KEY - to] */
 static int n_maps;
 static uint32_t remapped;       /* bit per BUTTONS entry: it is the source of a map */
 #define XINPUT_LEN 20
@@ -434,6 +441,19 @@ struct pad {
 	int64_t guide_sent;
 	uint32_t mapped;        /* which entries of maps[] are pressed */
 	uint8_t spare[XINPUT_LEN];      /* last report's spare bits */
+
+	/* acting as the TV remote */
+	int remote;             /* it is now */
+	int remote_toggled;     /* the other way round than the TV's keyboard asks for */
+	int toggle_held;
+	unsigned remote_sent;   /* bit per REMOTE_KEYS entry that is pressed */
+	unsigned remote_wait;   /* held since before the switch: ignored until released */
+	uint8_t pad_wait[N_STATE];      /* the same for the other direction */
+	int64_t remote_next;    /* when a held arrow repeats */
+
+	/* the physical Guide button, which also turns the controller off */
+	int home_down;
+	int64_t home_since, home_let_go;
 
 	/* D-input */
 	struct input_absinfo abs[ABS_CNT];
@@ -563,6 +583,18 @@ static void open_app(const char *app)
 	dup2(2, 1);
 	execl("/bin/sh", "sh", "-c", script, "guide", app, (char *)NULL);
 	logmsg("cannot run sh: %s", strerror(errno));
+	_exit(127);
+}
+
+/* Call a TV service. The answer goes to the log. */
+static void luna(const char *call, const char *args)
+{
+	if (fork())
+		return;
+	signal(SIGCHLD, SIG_DFL);
+	dup2(2, 1);
+	execl("/bin/sh", "sh", "-c", "PATH=$PATH:/usr/bin:/usr/sbin:/bin\n"
+	      "echo \"$1: $(luna-send -n 1 \"luna://$1\" \"$2\" 2>&1)\"", "luna", call, args, (char *)NULL);
 	_exit(127);
 }
 
@@ -707,12 +739,318 @@ static void dead_zone(int *x, int *y)
 #undef CLAMP16
 }
 
+/* ---- TV remote. LG's on-screen keyboard ignores controllers, and its Home screen sometimes stops
+ * answering them after an app was used, so while one of these is open the D-pad or
+ * left stick, A and B act as the remote's arrows, OK and Back. They are written to the TV's own
+ * remote control device: a new keyboard device could make the TV hide its on-screen one. */
+enum { RC_UP, RC_DOWN, RC_LEFT, RC_RIGHT, RC_OK, RC_BACK, RC_VOLUP, RC_VOLDOWN, RC_MUTE, RC_POWER, N_REMOTE };
+#define RC_ARROWS (1u << RC_UP | 1u << RC_DOWN | 1u << RC_LEFT | 1u << RC_RIGHT)
+static const uint16_t REMOTE_KEYS[N_REMOTE] = { KEY_UP, KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_ENTER, 412,
+	KEY_VOLUMEUP, KEY_VOLUMEDOWN, KEY_MUTE, KEY_POWER };
+#define RC_REPEATS (RC_ARROWS | 1u << RC_VOLUP | 1u << RC_VOLDOWN)
+static int keyboard_open, home_open, remote_fd = -1, remote_repeats;
+
+static int remote_open(void)
+{
+	static int64_t retry;
+	struct dirent **ents;
+	char dir[96], node[64], name[64];
+	unsigned rep[2] = { 0, 0 };
+	int n, i;
+
+	if (remote_fd >= 0)
+		return 1;
+	if (now_ms() < retry)
+		return 0;
+	retry = now_ms() + 5000;
+	n = scandir("/sys/class/input", &ents, NULL, versionsort);
+	for (i = 0; i < n; free(ents[i++])) {
+		if (remote_fd >= 0 || strncmp(ents[i]->d_name, "event", 5))
+			continue;
+		snprintf(dir, sizeof dir, "/sys/class/input/%.31s/device", ents[i]->d_name);
+		if (sysread(dir, "name", name, sizeof name) || strcmp(name, "LGE RCU"))
+			continue;
+		snprintf(dir, sizeof dir, "/sys/class/input/%.31s", ents[i]->d_name);
+		snprintf(node, sizeof node, "/dev/input/%.31s", ents[i]->d_name);
+		remote_fd = open_node(node, sysdev(dir), "remote", O_WRONLY | O_NONBLOCK);
+	}
+	if (n >= 0)
+		free(ents);
+	if (remote_fd < 0) {
+		logmsg("the TV's remote control device was not found");
+		return 0;
+	}
+	/* does the kernel repeat its held keys? */
+	remote_repeats = !ioctl(remote_fd, EVIOCGREP, rep) && rep[0];
+	return 1;
+}
+
+static void remote_send(unsigned keys, int value)
+{
+	struct event ev[N_REMOTE + 1];
+	int i, n = 0;
+
+	memset(ev, 0, sizeof ev);
+	for (i = 0; i < N_REMOTE; i++) {
+		if (!(keys >> i & 1))
+			continue;
+		ev[n].type = EV_KEY;
+		ev[n].code = REMOTE_KEYS[i];
+		ev[n++].value = value;
+	}
+	if (!n++ || remote_fd < 0)
+		return;
+	if (write(remote_fd, ev, n * sizeof *ev) < 0) {
+		logmsg("remote control device: %s", strerror(errno));
+		close(remote_fd);
+		remote_fd = -1;
+	}
+}
+
+/* Which remote keys the controller's buttons stand for. */
+static unsigned remote_keys(const struct pad *p, const int *out)
+{
+	int x = out[A_X], y = out[A_Y], ax = abs(x), ay = abs(y);
+	unsigned keys = 0;
+
+	if (ax > ay ? ax > (p->remote_sent & RC_ARROWS ? 12000 : 18000) :
+		      ay > (p->remote_sent & RC_ARROWS ? 12000 : 18000)) {
+		if (ax > ay)
+			keys = 1u << (x < 0 ? RC_LEFT : RC_RIGHT);
+		else
+			keys = 1u << (y < 0 ? RC_UP : RC_DOWN);
+	}
+	if (out[A_HX])
+		keys |= 1u << (out[A_HX] < 0 ? RC_LEFT : RC_RIGHT);
+	if (out[A_HY])
+		keys |= 1u << (out[A_HY] < 0 ? RC_UP : RC_DOWN);
+	return keys | (out[K_A] ? 1u << RC_OK : 0) | (out[K_B] ? 1u << RC_BACK : 0);
+}
+
+/* Send out[] to the TV as remote keys, if that is wanted now, and take it away from the pad. A
+ * button held during the switch does nothing more until it is released: the B that closes the
+ * keyboard must not also go back in the app. */
+static void remote_update(struct pad *p, int *out)
+{
+	int i, v, toggle = 0, on;
+	unsigned keys, tv = 0;
+
+	for (i = 0; i < n_maps; i++) {
+		if (maps[i].to > TO_REMOTE)
+			continue;
+		v = p->mapped >> i & 1;
+		if (maps[i].from.kind == 'b') {
+			v = button_state(p, maps[i].from.pos);
+			if (BUTTONS[maps[i].from.pos].value == 255)
+				v = v >= TRIGGER_KEY_AT;
+		}
+		if (maps[i].to == TO_REMOTE)
+			toggle |= v;
+		else if (v)
+			tv |= 1u << (RC_VOLUP + TO_KEY - maps[i].to);
+	}
+	if (toggle && !p->toggle_held)
+		p->remote_toggled ^= 1;
+	p->toggle_held = toggle;
+	on = (keyboard_open || home_open) ^ p->remote_toggled;
+	if (!on && !p->remote && !p->remote_sent) {
+		keys = 0;
+	} else {
+		on = on && remote_open();
+		keys = remote_keys(p, out);
+	}
+	if (on != p->remote) {
+		logmsg("player %d: acts as %s", p->player, on ? "the TV remote" : "a controller");
+		p->remote_wait = on ? keys : 0;
+		for (i = 0; i < N_STATE; i++)
+			p->pad_wait[i] = !on && out[i] && i != K_MODE && (i < A_X || i > A_RY);
+		p->remote = on;
+	}
+	if (!on)
+		keys = 0;
+	p->remote_wait &= keys;
+	keys &= ~p->remote_wait;
+	if (tv && remote_open())
+		keys |= tv;
+	if (keys != p->remote_sent) {
+		remote_send(p->remote_sent & ~keys, 0);
+		remote_send(keys & ~p->remote_sent, 1);
+		p->remote_sent = keys;
+		p->remote_next = now_ms() + 400;
+	}
+	for (i = 0; i < N_STATE; i++) {
+		if (!out[i])
+			p->pad_wait[i] = 0;
+		if (p->pad_wait[i] || (on && i != K_MODE))
+			out[i] = 0;
+	}
+}
+
+static void remote_repeat(struct pad *p, int64_t now)
+{
+	if (!(p->remote_sent & RC_REPEATS) || remote_repeats || now < p->remote_next)
+		return;
+	remote_send(p->remote_sent & RC_REPEATS, 2);
+	p->remote_next = now + 110;
+}
+
+/* ---- TV power */
+#define OFF_HOLD_MS 2000        /* 8BitDo controllers turn off when Home is held for 3 s */
+#define OFF_LET_GO_MS 3000      /* and may still report its release before they do */
+#define IDLE_MIN_MS 5000
+static char tv_state[32];       /* as the TV calls it, without spaces; "" = unknown */
+static int tv_changing;
+static int64_t resumed_at;      /* when the TV last came out of sleep */
+static int64_t power_on_at, power_on_until, power_on_check_at, power_off_at, power_check_at, power_release;        /* 0 = not due */
+
+static int tv_standby(void)
+{
+	return strstr(tv_state, "Standby") || !strcmp(tv_state, "Suspend") || !strcmp(tv_state, "PowerOff");
+}
+
+static void power_key(void)
+{
+	if (!remote_open())
+		return;
+	remote_send(1u << RC_POWER, 1);
+	power_release = now_ms() + 100;
+}
+
+/* Remember when adapters wait for a controller. With one that was waiting for a while, a controller
+ * is really being turned on; otherwise the TV may just have switched the USB port off and on. */
+static int idle_before(const char *port, int waiting)
+{
+	static struct { char port[32]; int64_t since, seen; } tab[8];
+	static int next;
+	int64_t now = now_ms();
+	int i;
+
+	for (i = 0; i < 8; i++)
+		if (!strcmp(tab[i].port, port))
+			break;
+	if (!waiting)
+		return i < 8 && now - tab[i].seen < 15000 && tab[i].seen - tab[i].since >= IDLE_MIN_MS;
+	if (i == 8) {
+		i = next++ % 8;
+		snprintf(tab[i].port, sizeof tab[i].port, "%s", port);
+		tab[i].seen = 0;
+	}
+	if (!tab[i].seen || now - tab[i].seen > 5000)
+		tab[i].since = now;
+	tab[i].seen = now;
+	return 1;
+}
+
+/* Not every adapter shows that it waits, so remember, too, when a controller went away and how. One
+ * that was turned off by hand and is back was turned on. Otherwise the TV may have switched the
+ * port off and on on its way to standby, so it has to have been away for longer. */
+#define BACK_BY_HAND_MS 1200
+#define BACK_MS 10000
+static int64_t went_away(const char *port, int by_hand)         /* by_hand < 0 asks: may it turn the TV on? */
+{
+	static struct { char port[32]; int64_t at; int by_hand; } tab[8];
+	static int next;
+	int i;
+
+	for (i = 0; i < 8; i++)
+		if (!strcmp(tab[i].port, port))
+			break;
+	if (by_hand < 0)
+		return i < 8 && now_ms() - tab[i].at >= (tab[i].by_hand ? BACK_BY_HAND_MS : BACK_MS);
+	if (i == 8) {
+		i = next++ % 8;
+		snprintf(tab[i].port, sizeof tab[i].port, "%s", port);
+	}
+	tab[i].at = now_ms();
+	tab[i].by_hand = by_hand;
+	return 1;
+}
+
+/* ---- Letting the adapter end the TV's sleep. When a controller is turned on, its adapter leaves the
+ * bus and comes back as another device, so the USB ports above it have to be allowed to wake the
+ * TV, too. The same happens when a controller goes to sleep, which must not turn the TV on. The driver
+ * sleeps as well and can not tell the two apart then, so this is only ever allowed while the
+ * adapters wait for a controller: the next thing to happen can only be one being turned on. */
+#define MAX_WAKERS 12
+static char wakers[MAX_WAKERS][256];    /* sysfs files that were "disabled" before */
+static int n_wakers, short_sleeps;
+
+static int wake_write(const char *file, const char *value)
+{
+	int fd = open(file, O_WRONLY | O_CLOEXEC), ok;
+
+	if (fd < 0)
+		return 0;
+	ok = write(fd, value, strlen(value)) > 0;
+	close(fd);
+	return ok;
+}
+
+static void wake_forbid(void)
+{
+	if (n_wakers)
+		logmsg("the adapter can not wake the TV any more");
+	while (n_wakers)
+		wake_write(wakers[--n_wakers], "disabled");
+}
+
+static void wake_allow(const char *port)
+{
+	char link[96], path[PATH_MAX], dir[256], value[16], *slash;
+	int able = 0, was = n_wakers;
+
+	snprintf(link, sizeof link, "/sys/bus/usb/devices/%.31s", port);
+	if (!realpath(link, path))
+		return;
+	/* the adapter, the hubs it is plugged into, and the USB controller */
+	while ((slash = strrchr(path, '/')) && !strncmp(path, "/sys/devices/", 13)) {
+		if (snprintf(dir, sizeof dir - 8, "%s/power", path) < (int)sizeof dir - 8 &&
+		    !sysread(dir, "wakeup", value, sizeof value)) {
+			able |= !strcmp(value, "enabled");
+			strcat(dir, "/wakeup");
+			if (!strcmp(value, "disabled") && n_wakers < MAX_WAKERS && wake_write(dir, "enabled")) {
+				strcpy(wakers[n_wakers++], dir);
+				able = 1;
+			}
+		}
+		*slash = 0;
+	}
+	if (n_wakers > was)
+		logmsg("the adapter on USB %s may wake the TV", port);
+	if (!able) {
+		static int complained;
+		if (!complained++)
+			logmsg("this TV's USB ports can not wake it");
+	}
+}
+
+/* Called with every scan, with the ports of the n adapters without a controller. */
+static void wake_update(char (*ports)[32], int n)
+{
+	int i, used = 0;
+
+	for (i = 0; i < MAX_PADS; i++)
+		used |= pads[i].usb >= 0 || pads[i].evdev >= 0;
+	if (!opt_usb_wake || !opt_power_on || !n || used || short_sleeps >= 3)
+		wake_forbid();
+	else
+		for (i = 0; i < n; i++)
+			wake_allow(ports[i]);
+}
+
 /* Publish whatever changed since the last call. */
 static void pad_flush(struct pad *p)
 {
 	struct event ev[N_STATE + 3];   /* trigger buttons and EV_SYN come on top */
 	int out[N_STATE], i, n = 0;
 
+	if (p->state[K_MODE] && !p->home_down) {
+		p->home_down = 1;
+		p->home_since = now_ms();
+	} else if (!p->state[K_MODE] && p->home_down) {
+		p->home_down = 0;
+		p->home_let_go = now_ms();
+	}
 	assign_buttons(p, out);
 	if (opt_guide.kind != GUIDE_PASS || opt_guide_hold.kind != GUIDE_PASS)
 		guide_update(p, out);
@@ -720,6 +1058,7 @@ static void pad_flush(struct pad *p)
 		dead_zone(&out[A_X], &out[A_Y]);
 		dead_zone(&out[A_RX], &out[A_RY]);
 	}
+	remote_update(p, out);
 	memset(ev, 0, sizeof ev);
 	for (i = 0; i < N_STATE; i++) {
 		int trigger = i == A_Z || i == A_RZ;
@@ -756,7 +1095,8 @@ static int submit(struct pad *p, struct xfer *x, int type, int ep, int len)
 	x->urb.buffer_length = len;
 	x->urb.usercontext = x;
 	if (ioctl(p->usb, USBDEVFS_SUBMITURB, &x->urb)) {
-		if (errno == ENODEV || errno == ESHUTDOWN)
+		/* EBUSY: the TV slept or reset the port, and the kernel gave the adapter to xpad */
+		if (errno == ENODEV || errno == ESHUTDOWN || errno == EBUSY)
 			p->dead = 1;
 		else
 			logmsg("player %d: USB submit on endpoint %02x: %s", p->player, ep, strerror(errno));
@@ -1347,7 +1687,14 @@ static void detach(struct pad *p)
 {
 	if (p->usb < 0 && p->evdev < 0)
 		return;
-	logmsg("player %d: adapter disconnected", p->player);
+	int64_t now = now_ms(), end = p->home_down ? now : p->home_let_go;
+	int by_hand = p->home_since && end - p->home_since >= OFF_HOLD_MS && now - end <= OFF_LET_GO_MS;
+	logmsg("player %d: adapter disconnected%s", p->player, by_hand ? ", controller turned off by hand" : "");
+	went_away(p->port, by_hand);
+	if (by_hand && opt_power_off && !stopping)
+		power_off_at = now + 400;       /* unless it comes right back */
+	p->home_down = 0;
+	p->home_since = 0;
 	if (p->usb >= 0)
 		xinput_detach(p);
 	if (p->evdev >= 0)
@@ -1399,6 +1746,16 @@ static void attach(const struct usbdev *u, int evfd, const char *evname)
 		return;
 	}
 	p->expires = 0;
+	p->home_down = 0;
+	p->home_since = 0;
+	power_off_at = 0;
+	if (opt_power_on && (idle_before(u->port, 0) || went_away(u->port, -1))) {
+		power_on_at = now_ms() + (resumed_at && now_ms() - resumed_at < 15000 ? 0 : 300);
+		power_on_until = now_ms() + 15000;
+	} else if (tv_standby()) {
+		logmsg("the TV is left off: %s", opt_power_on ? "the controller was hardly gone" :
+		       "turning it on is not enabled");
+	}
 	logmsg("player %d: %04x:%04x \"%s\" on USB %s, %s", p->player, u->vid, u->pid, u->product,
 	       u->port, evfd >= 0 ? "D-input mode" : "X-input mode");
 }
@@ -1462,14 +1819,20 @@ static int idle_in_use(const struct usbdev *u, const char *evname)
 	struct event ev[32];
 	int i, j, n, fd;
 
-	for (i = 0; i < MAX_PADS; i++)
-		if (tab[i].bus == u->bus && tab[i].dev == u->dev)
+	for (i = 0; i < MAX_PADS; i++) {
+		struct { uint16_t id[4]; } id;
+		if (tab[i].bus != u->bus || tab[i].dev != u->dev)
+			continue;
+		if (!ioctl(tab[i].fd, EVIOCGID, &id))
 			break;
+		close(tab[i].fd);       /* another adapter got the same number, after a sleep of the TV */
+		tab[i].bus = tab[i].dev = 0;
+	}
 	if (i == MAX_PADS) {
 		if ((fd = open_gamepad(evname)) < 0)
 			return 0;
 		i = next++ % MAX_PADS;
-		if (tab[i].bus && !tab[i].used)
+		if (tab[i].bus)
 			close(tab[i].fd);
 		tab[i].bus = u->bus;
 		tab[i].dev = u->dev;
@@ -1482,8 +1845,6 @@ static int idle_in_use(const struct usbdev *u, const char *evname)
 		for (j = 0; j < n / (int)sizeof *ev; j++)
 			tab[i].used |= (ev[j].type == EV_KEY && ev[j].value == 1) ||
 				       (ev[j].type == EV_SYN && ev[j].code == SYN_DROPPED);
-	if (tab[i].used)
-		close(tab[i].fd);
 	return tab[i].used;
 }
 
@@ -1511,11 +1872,17 @@ static void scan(void)
 	struct dirent **ents;
 	struct usbdev u;
 	char path[PATH_MAX];
-	int n, i, fd;
+	int n, i, fd, n_waiting = 0;
+	char waiting[8][32];
 
 	n = scandir("/sys/bus/usb/devices", &ents, is_usb_dir, versionsort);
 	for (i = 0; i < n; free(ents[i++])) {
 		snprintf(path, sizeof path, "/sys/bus/usb/devices/%s", ents[i]->d_name);
+		if (!read_usbdev(path, &u) && is_ours(&u) && is_idle(&u) && !port_active(u.port)) {
+			idle_before(u.port, 1);
+			if (n_waiting < 8)
+				snprintf(waiting[n_waiting++], sizeof waiting[0], "%s", u.port);
+		}
 		if (read_usbdev(path, &u) || u.ifnum < 0 || !is_ours(&u) || is_idle(&u) ||
 		    port_active(u.port) || retry_after(&u, 0) > now_ms())
 			continue;
@@ -1525,6 +1892,7 @@ static void scan(void)
 	}
 	if (n >= 0)
 		free(ents);
+	wake_update(waiting, n_waiting);
 	if (!opt_dinput)
 		return;
 	n = scandir("/sys/class/input", &ents, is_event, versionsort);
@@ -1567,6 +1935,284 @@ static void on_signal(int sig)
 
 static void reload(void);
 
+/* ------------------------------------------------------------------ what the TV reports */
+
+/* state is keyboard_open or home_open */
+static void set_open(int *state, int open, const char *what)
+{
+	int i;
+
+	if (open == *state)
+		return;
+	*state = open;
+	logmsg("the TV's %s is %s", what, open ? "open" : "closed");
+	for (i = 0; i < MAX_PADS; i++) {
+		pads[i].remote_toggled = 0;
+		if (pads[i].ufd >= 0)
+			pad_flush(&pads[i]);
+	}
+}
+
+/* "currentWidget":{"focus":true or false,...}, or NULL when there are no reports any more */
+static int keyboard_line(const char *s)
+{
+	const char *f = s ? strstr(s, "\"focus\":") : NULL;
+
+	if (s && !f)
+		return 0;
+	set_open(&keyboard_open, f && !strncmp(f + 8, "true", 4), "keyboard");
+	return 1;
+}
+
+static char front_app[128], home_app[128];      /* home_app: the one chosen instead of LG's */
+
+static void home_update(void)
+{
+	set_open(&home_open, front_app[0] && (!strcmp(front_app, home_app) ||
+		 !strcmp(front_app, "com.webos.app.home")), "Home screen");
+}
+
+/* "appId":"the app in front" */
+static int front_line(const char *s)
+{
+	const char *f = s ? strstr(s, "\"appId\":\"") : NULL;
+
+	front_app[0] = 0;
+	if (f)
+		sscanf(f + 9, "%127[^\"]", front_app);
+	home_update();
+	return !s || f;
+}
+
+/* "defaultApps":{"home":"the app that is Home",...} */
+static int home_line(const char *s)
+{
+	const char *f = s ? strstr(s, "\"defaultApps\":") : NULL;
+
+	if (f && (f = strstr(f, "\"home\":\"")))
+		sscanf(f + 8, "%127[^\"]", home_app);
+	home_update();
+	return 1;
+}
+
+/* "state":"Active", "Active Standby", "Suspend", "Screen Off", ...; with "processing" on the way
+ * from one to another. Spaces are gone already. */
+static int watch_again;         /* the TV was off: its services may have forgotten the driver */
+
+static int power_line(const char *s)
+{
+	const char *f = s ? strstr(s, "\"state\":\"") : NULL;
+	char was[sizeof tv_state];
+
+	if (s && !f)
+		return 0;
+	strcpy(was, tv_state);
+	tv_state[0] = 0;
+	tv_changing = f && strstr(s, "\"processing\":");
+	if (f)
+		sscanf(f + 9, "%31[^\"]", tv_state);
+	if (!strcmp(tv_state, "Active"))
+		power_on_check_at = 0;          /* it is on, whatever comes next */
+	if (strcmp(was, tv_state) && tv_state[0]) {
+		logmsg("the TV's power state is %s", tv_state);
+		if (was[0] && !strcmp(tv_state, "Active"))
+			watch_again = 1;
+	}
+	return 1;
+}
+
+static struct watch {
+	const char *call, *args;
+	int (*line)(const char *s);
+	int fd;
+	pid_t pid;
+	int64_t retry;
+	size_t len;
+	int complained;
+	char buf[4096];
+} watches[] = {
+	{ .call = "com.webos.service.ime/registerRemoteKeyboard", .args = "{\"subscribe\":true}",
+	  .line = keyboard_line, .fd = -1 },
+	{ .call = "com.webos.applicationManager/getForegroundAppInfo", .args = "{\"subscribe\":true}",
+	  .line = front_line, .fd = -1 },
+	{ .call = "com.webos.settingsservice/getSystemSettings",
+	  .args = "{\"category\":\"general\",\"keys\":[\"defaultApps\"],\"subscribe\":true}",
+	  .line = home_line, .fd = -1 },
+	{ .call = "com.webos.service.tvpower/power/getPowerState", .args = "{\"subscribe\":true}",
+	  .line = power_line, .fd = -1 },
+};
+#define N_WATCHES 4
+
+static int watch_wanted(const struct watch *w)
+{
+	if (w->line == keyboard_line)
+		return opt_keyboard;
+	if (w->line == power_line)
+		return 1;
+	return opt_home_remote;
+}
+
+static void watch_stop(struct watch *w)
+{
+	if (w->fd < 0)
+		return;
+	close(w->fd);
+	kill(w->pid, SIGTERM);
+	w->fd = -1;
+	w->len = 0;
+	w->line(NULL);
+}
+
+/* A terminal instead of a pipe, so that luna-send does not hold back its output, and so that it
+ * ends together with the driver. */
+static void watch_start(struct watch *w)
+{
+	w->retry = now_ms() + 30000;
+	w->pid = forkpty(&w->fd, NULL, NULL, NULL);
+	if (w->pid < 0) {
+		if (!w->complained++)
+			logmsg("cannot watch the TV's state: %s", strerror(errno));
+		w->fd = -1;
+		return;
+	}
+	if (!w->pid) {
+		signal(SIGCHLD, SIG_DFL);
+		signal(SIGPIPE, SIG_DFL);
+		execl("/bin/sh", "sh", "-c", "PATH=$PATH:/usr/bin:/usr/sbin:/bin\n"
+		      "exec luna-send -i \"luna://$1\" \"$2\"", "watch", w->call, w->args, (char *)NULL);
+		_exit(127);
+	}
+	fcntl(w->fd, F_SETFD, FD_CLOEXEC);
+	fcntl(w->fd, F_SETFL, O_NONBLOCK);
+}
+
+/* Each message is one line. */
+static void watch_read(struct watch *w)
+{
+	char b[512];
+	int n, i;
+
+	while ((n = read(w->fd, b, sizeof b)) > 0) {
+		for (i = 0; i < n; i++) {
+			if (b[i] != '\n') {
+				if (b[i] != ' ' && b[i] != '\r' && b[i] != '\\' && w->len < sizeof w->buf - 1)
+					w->buf[w->len++] = b[i];
+				continue;
+			}
+			w->buf[w->len] = 0;
+			w->len = 0;
+			if (w->line(w->buf))
+				continue;
+			if (w->complained++ < 5)
+				logmsg("%s: %.200s", w->call, w->buf);
+			if (strstr(w->buf, "\"returnValue\":false")) {
+				watch_stop(w);  /* the service went away; ask again later */
+				return;
+			}
+		}
+	}
+	if (n < 0 && (errno == EAGAIN || errno == EINTR))
+		return;
+	watch_stop(w);
+}
+
+/* After the TV was off. */
+static void watch_renew(void)
+{
+	int i;
+
+	for (i = 0; i < N_WATCHES; i++) {
+		if (watches[i].line == power_line && !strcmp(tv_state, "Active"))
+			continue;       /* it just told */
+		watch_stop(&watches[i]);
+		watches[i].retry = now_ms() + 1000;
+	}
+}
+
+/* ------------------------------------------------------------------ TV power */
+
+/* Called all the time. Steps scheduled by attach() and detach() are due after a moment, so that a
+ * change that is already under way, by the remote for example, is not turned around. */
+static void power_timers(int64_t now)
+{
+	struct timespec t;
+	static int64_t asleep = -1;
+	int64_t gap;
+
+	/* the clocks differ by the time the whole TV was suspended */
+	clock_gettime(CLOCK_BOOTTIME, &t);
+	gap = t.tv_sec * 1000LL + t.tv_nsec / 1000000 - now_ms();
+	if (asleep >= 0 && gap - asleep > 2000) {
+		int slept = (gap - asleep) / 1000;
+		char irq[16] = "unknown";
+		sysread("/sys/power", "pm_wakeup_irq", irq, sizeof irq);
+		logmsg("the TV was suspended for %d s, the adapter %s wake it, woken by interrupt %s", slept,
+		       n_wakers ? "could" : "could not", irq);
+		luna("com.webos.service.tvpower/power/getPowerOnReason", "{}");
+		resumed_at = now;
+		watch_again = 1;
+		/* what is left of the adapters' connections may be dead without saying so */
+		for (int i = 0; i < MAX_PADS; i++) {
+			if (pads[i].usb < 0 && pads[i].evdev < 0)
+				continue;
+			pads[i].home_down = 0;
+			pads[i].home_since = 0;
+			pads[i].dead = 1;
+		}
+		if (power_on_at)
+			power_on_at = now;      /* before it goes back to sleep */
+		if (n_wakers && slept < 10 && ++short_sleeps == 3)
+			logmsg("the TV does not stay asleep while the adapter may wake it");
+	}
+	asleep = gap;
+
+	if (power_release && now >= power_release) {
+		power_release = 0;
+		remote_send(1u << RC_POWER, 0);
+	}
+	if (power_on_at && now >= power_on_at) {
+		power_on_at = 0;
+		logmsg("controller turned on, TV is %s%s", tv_state[0] ? tv_state : "in an unknown state",
+		       tv_changing ? " (changing)" : "");
+		if (tv_changing && now < power_on_until) {
+			power_on_at = now + 1000;       /* on its way to standby, or on already? */
+		} else if (!strcmp(tv_state, "ScreenOff")) {
+			luna("com.webos.service.tvpower/power/turnOnScreen", "{}");
+		} else if (tv_standby() || !tv_state[0]) {
+			/* unlike the power key, this can not turn it off */
+			luna("com.webos.service.tvpower/power/powerOn", "{\"reason\":\"remoteKey\"}");
+			power_on_check_at = now + 3000;
+		}
+	}
+	if (power_on_check_at && now >= power_on_check_at) {
+		power_on_check_at = 0;
+		if (tv_standby() && !tv_changing) {
+			logmsg("the TV is still in standby, trying the remote's power key");
+			power_key();
+		}
+	}
+	if (power_off_at && now >= power_off_at) {
+		int i, used = 0;
+		power_off_at = 0;
+		for (i = 0; i < MAX_PADS; i++)
+			used |= pads[i].usb >= 0 || pads[i].evdev >= 0;
+		if (used || tv_standby()) {
+			logmsg("the TV is left on: %s", used ? "a controller is in use" : "it is off already");
+		} else {
+			logmsg("controller turned off by hand, turning the TV off");
+			luna("com.webos.service.tvpower/power/powerOff", "{\"reason\":\"remoteKey\"}");
+			power_check_at = now + 5000;
+		}
+	}
+	if (power_check_at && now >= power_check_at) {
+		power_check_at = 0;
+		if (!strcmp(tv_state, "Active") && !tv_changing) {
+			logmsg("the TV is still on, trying the remote's power key");
+			power_key();
+		}
+	}
+}
+
 static int run(void)
 {
 	int lock, uev, i;
@@ -1594,7 +2240,7 @@ static int run(void)
 	logmsg("8bitdo-driver %s started", VERSION);
 
 	while (!stopping) {
-		struct pollfd pfd[1 + 3 * MAX_PADS];
+		struct pollfd pfd[1 + N_WATCHES + 3 * MAX_PADS];
 		int64_t now = now_ms();
 		int timeout = SCAN_MS, n;
 
@@ -1607,6 +2253,25 @@ static int run(void)
 			scan();
 			next_scan = now_ms() + SCAN_MS;
 		}
+		for (i = 0; i < N_WATCHES; i++) {
+			struct watch *w = &watches[i];
+			if (!watch_wanted(w))
+				watch_stop(w);
+			else if (w->fd < 0 && now >= w->retry)
+				watch_start(w);
+			pfd[1 + 3 * MAX_PADS + i] = (struct pollfd){ .fd = w->fd, .events = POLLIN };
+		}
+		power_timers(now);
+		if (power_off_at)
+			timeout = 50;
+		if (watch_again) {
+			watch_again = 0;
+			watch_renew();
+			next_scan = 0;
+			timeout = 200;
+		}
+		if (power_release)
+			timeout = 50;
 		pfd[0] = (struct pollfd){ .fd = uev, .events = POLLIN };
 		for (i = 0; i < MAX_PADS; i++) {
 			struct pad *p = &pads[i];
@@ -1619,6 +2284,10 @@ static int run(void)
 				detach(p), p->dead = 0;
 			if (p->ufd >= 0 && p->expires && now >= p->expires)
 				pad_destroy(p);
+			if (p->remote_sent & RC_REPEATS) {
+				remote_repeat(p, now);
+				timeout = timeout < 20 ? timeout : 20;
+			}
 			if (p->guide_held || p->guide_sent) {
 				pad_flush(p);
 				timeout = timeout < 20 ? timeout : 20;
@@ -1637,7 +2306,7 @@ static int run(void)
 						timeout = timeout < 10 ? timeout : 10;
 			}
 		}
-		n = poll(pfd, 1 + 3 * MAX_PADS, timeout);
+		n = poll(pfd, 1 + N_WATCHES + 3 * MAX_PADS, timeout);
 		if (n <= 0)
 			continue;
 		if (pfd[0].revents) {
@@ -1645,6 +2314,9 @@ static int run(void)
 				;
 			next_scan = 0;
 		}
+		for (i = 0; i < N_WATCHES; i++)
+			if (pfd[1 + 3 * MAX_PADS + i].revents)
+				watch_read(&watches[i]);
 		for (i = 0; i < MAX_PADS; i++) {
 			struct pad *p = &pads[i];
 			if (pfd[1 + 3 * i].revents) {
@@ -1662,6 +2334,9 @@ static int run(void)
 				pad_requests(p);
 		}
 	}
+	wake_forbid();
+	for (i = 0; i < N_WATCHES; i++)
+		watch_stop(&watches[i]);
 	for (i = 0; i < MAX_PADS; i++) {
 		detach(&pads[i]);
 		pad_destroy(&pads[i]);
@@ -2002,11 +2677,17 @@ static void usage(void)
 	      "                    app, button:NAME: act as that button (see --map), off: nothing\n"
 	      "  --guide-hold ACTION  the same for a long press; pass sends it to the app in use\n"
 	      "  --map FROM:TO     make button FROM act as TO; repeatable. Buttons: a b x y lb rb lt rt back\n"
-	      "                    start guide l3 r3 up down left right. TO can also be none. For an extra\n"
+	      "                    start guide l3 r3 up down left right. TO can also be none, or remote: switch\n"
+	      "                    between controller and TV remote, or volup, voldown, mute. For an extra\n"
 	      "                    button (L4, R4, paddle), FROM is the name the log shows when it is\n"
 	      "                    pressed, e.g. x14.0, k132 or r10.0\n"
 	      "  --home-button     same as --guide home\n"
 	      "  --no-rumble       same as --rumble 0\n"
+	      "  --power-on        turning a controller on turns the TV on, if its standby allows that\n"
+	      "  --usb-wake        the same, and let the adapter wake a TV that is fully asleep\n"
+	      "  --power-off       turning the controller off by holding Home turns the TV off\n"
+	      "  --no-keyboard     do not act as the TV remote while the on-screen keyboard is open\n"
+	      "  --no-home-remote  nor while the Home screen is open\n"
 	      "  --no-dinput       leave adapters in D-input mode alone\n"
 	      "  --version\n", stderr);
 }
@@ -2058,7 +2739,15 @@ static int add_map(const char *s)
 		return 0;
 	to++;
 	maps[n_maps].to = find_button(to, strlen(to));
-	if (maps[n_maps].to < 0 && strcmp(to, "none"))
+	if (!strcmp(to, "remote"))
+		maps[n_maps].to = TO_REMOTE;
+	else if (!strcmp(to, "volup"))
+		maps[n_maps].to = TO_KEY;
+	else if (!strcmp(to, "voldown"))
+		maps[n_maps].to = TO_KEY - 1;
+	else if (!strcmp(to, "mute"))
+		maps[n_maps].to = TO_KEY - 2;
+	else if (maps[n_maps].to < 0 && strcmp(to, "none"))
 		return 0;
 	maps[n_maps++].from = from;
 	if (from.kind == 'b')
@@ -2092,7 +2781,8 @@ static int parse_options(int argc, char **argv)
 
 	verbose = opt_all = opt_swap = opt_deadzone = n_extra_ids = n_maps = 0;
 	remapped = 0;
-	opt_dinput = 1;
+	opt_dinput = opt_keyboard = opt_home_remote = 1;
+	opt_power_on = opt_power_off = opt_usb_wake = 0;
 	opt_rumble = 100;
 	opt_guide.kind = opt_guide_hold.kind = GUIDE_PASS;
 	identity = IDENTITIES;
@@ -2124,6 +2814,16 @@ static int parse_options(int argc, char **argv)
 			opt_rumble = 0;
 		} else if (!strcmp(a, "--no-dinput")) {
 			opt_dinput = 0;
+		} else if (!strcmp(a, "--power-on")) {
+			opt_power_on = 1;
+		} else if (!strcmp(a, "--usb-wake")) {
+			opt_power_on = opt_usb_wake = 1;
+		} else if (!strcmp(a, "--power-off")) {
+			opt_power_off = 1;
+		} else if (!strcmp(a, "--no-keyboard")) {
+			opt_keyboard = 0;
+		} else if (!strcmp(a, "--no-home-remote")) {
+			opt_home_remote = 0;
 		} else if (!strcmp(a, "--id") && i + 1 < argc && n_extra_ids < MAX_EXTRA_IDS &&
 			   sscanf(argv[i + 1], "%4x:%4x", &extra_ids[n_extra_ids].vid,
 				  &extra_ids[n_extra_ids].pid) == 2) {

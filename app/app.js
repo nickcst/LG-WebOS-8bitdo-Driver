@@ -15,6 +15,7 @@
   var BUTTONS = [['a', 'A'], ['b', 'B'], ['x', 'X'], ['y', 'Y'], ['lb', 'LB'], ['rb', 'RB'], ['lt', 'LT'], ['rt', 'RT'],
     ['up', 'D-pad up'], ['down', 'D-pad down'], ['left', 'D-pad left'], ['right', 'D-pad right'],
     ['l3', 'Left stick click'], ['r3', 'Right stick click'], ['back', 'View'], ['start', 'Menu'], ['guide', 'Guide']];
+  var TV_ACTIONS = { remote: 'TV remote on/off', volup: 'TV volume up', voldown: 'TV volume down', mute: 'TV mute' };
   /* what the same buttons are called on the emulated controller */
   var SONY = { a: 'Cross', b: 'Circle', x: 'Square', y: 'Triangle', lb: 'L1', rb: 'R1', lt: 'L2', rt: 'R2', l3: 'L3', r3: 'R3',
     back: 'Create', start: 'Options', guide: 'PS' };
@@ -125,8 +126,11 @@
     $('status').lastElementChild.textContent = text;
   }
 
+  var MODES = { xinput: 'X-input', dinput: 'D-input' }, modeRow;
+
   function showStatus() {
     var a = info.driver.adapters, ready, i;
+    if (modeRow) modeRow.draw();
     for (i = 0; i < a.length; i++)
       if (a[i].state === 'xinput' || a[i].state === 'dinput') ready = a[i];
     $('art').className = ready && info.driver.running ? '' : 'off';
@@ -315,10 +319,26 @@
     return it;
   }
 
+  /* X-input or D-input is chosen on the controller; nothing the TV could send changes it. */
+  function modeOf() {
+    var it = actionRow('Controller mode', 'D-input is needed for L4, R4 and paddles.', function () {
+      var now = adapterMode();
+      message(now ? 'The controller is in ' + MODES[now] + ' mode' : 'No controller is connected',
+        'The mode is chosen on the controller, not on the TV. Turn the controller off, then hold B while you turn it on for ' +
+        'D-input, or X for X-input (Xpad). Do this off the charging dock. Many controllers go back to X-input ' +
+        'the next time they are turned on.');
+    }), value = el('em');
+    it.el.insertBefore(value, it.el.lastElementChild);
+    it.draw = function () { value.textContent = MODES[adapterMode()] || 'Off'; };
+    it.draw();
+    return it;
+  }
+
   /* The name of a button on the emulated controller. */
   function targetName(t) {
     var own = LABELS[set.pad] || {};
     if (t === 'none') return 'Nothing';
+    if (TV_ACTIONS[t]) return TV_ACTIONS[t];
     return own[t] || BUTTONS[indexOf(BUTTONS, t)][1];
   }
 
@@ -357,7 +377,15 @@
     add(pickRow('Stick dead zone', 'Raise this if a stick drifts by itself.', DEADZONE, getter('deadzone'), setter('deadzone')));
     add(actionRow('Test controller', 'See every button, stick and trigger work, and try the rumble.', testController));
     add(actionRow('Button layout', set.maps.length ? set.maps.length + (set.maps.length === 1 ? ' button' : ' buttons') + ' changed' :
-      'Change what any button does, also L4, R4 and paddles.', function () { layout(0); }));
+      'Change any button, L4, R4 and paddles too, or use one for TV volume.', function () { layout(0); }));
+    add(modeRow = modeOf());
+    group('TV');
+    add(pickRow('Controller turns the TV on', 'Needs Quick Start+. Try \u201cAlso asleep\u201d if On does not work; not every TV allows it.',
+      [[false, 'Off'], ['on', 'On'], ['asleep', 'Also asleep']], getter('powerOn'), setter('powerOn')));
+    add(pickRow('Controller turns the TV off', 'When you hold its Home button to turn it off, not when it goes to sleep.',
+      [[false, 'Off'], [true, 'On']], getter('powerOff'), setter('powerOff')));
+    add(pickRow('Remote control on Home', 'On the Home screen the controller acts like the TV remote, which always works there.',
+      [[false, 'Off'], [true, 'On']], getter('homeRemote'), setter('homeRemote')));
     group('Driver');
     add(actionRow('Diagnostics', 'What the TV sees, and the driver\u2019s log.', diagnostics));
     add(actionRow('Restart driver', 'Try this if the controller stops responding.', restart));
@@ -544,6 +572,7 @@
     var list = BUTTONS.map(function (b) { return [b[0], targetName(b[0])]; });
     list.push(['none', 'Nothing']);
     list.push(['reset', standard ? 'Standard' : 'Not set']);
+    Object.keys(TV_ACTIONS).forEach(function (t) { list.push([t, TV_ACTIONS[t]]); });
     listDialog(name + ' acts as', '', list, 4, function (to) {
       if (m >= 0) set.maps.splice(m, 1);
       if (to !== 'reset') set.maps.push({ from: from, to: to });
@@ -863,8 +892,17 @@
     if (!document.hidden) animate();
   }
 
+  /* The TV stops turning controller presses into keys for an app that reads the controller itself,
+   * and Home needs those keys. So do not stay in the background: end, once nothing is under way. */
+  function leave() {
+    if (!document.hidden) return;
+    if (saveTimer) { clearTimeout(saveTimer); commit(); }
+    if (saving || busy) { setTimeout(leave, 300); return; }
+    window.close();
+  }
+
   document.addEventListener('visibilitychange', function () {
-    if (document.hidden) return;
+    if (document.hidden) { cancelAnimationFrame(frameId); leave(); return; }
     refresh();
     animate();
   });
