@@ -46,6 +46,8 @@ An LG firmware update can remove root, and the driver with it.
 
 ## Settings app
 
+**[Download version 1.6.0](https://github.com/nickcst/LG-WebOS-8bitdo-Driver/raw/main/dist/8bitdo-driver-1.6.0.ipk)** (.ipk)
+
 ![The settings app](docs/app.png)
 
 The app sets which controller apps see, what every button does, and the options below. It also
@@ -124,7 +126,7 @@ Not supported: Switch mode, and 8BitDo's Xbox-licensed models, which use a diffe
 pip install ziglang
 make          # builds bin/ for 32- and 64-bit ARM
 make test     # needs qemu-system-aarch64, zstd, cpio, kmod, dpkg, curl
-make ipk      # builds dist/8bitdo-driver.ipk, needs Node.js
+make ipk      # builds the .ipk in dist/, needs Node.js
 make test-app # needs Node.js with playwright
 ```
 

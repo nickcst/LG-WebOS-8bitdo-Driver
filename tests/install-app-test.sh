@@ -14,7 +14,7 @@ X
 chmod +x "$T/ssh" "$T/luna-send-pub"
 export T PATH="$T:$PATH"
 export REPLY_JSON='{"statusValue":30,"details":{"state":"installed"}}'
-if sh install-app.sh root@tv && cmp -s "$T/received" dist/8bitdo-driver.ipk; then echo "ok    installs the app"
+if sh install-app.sh root@tv && cmp -s "$T/received" dist/8bitdo-driver-*.ipk; then echo "ok    installs the app"
 else echo "FAIL  installs the app"; fail=1; fi
 export REPLY_JSON='{"statusValue":22,"details":{"errorCode":-5,"reason":"no"}}'
 if sh install-app.sh root@tv 2>/dev/null; then echo "FAIL  reports a refused install"; fail=1

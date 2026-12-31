@@ -17,8 +17,9 @@ bin/8bitdo-driver-aarch64: src/8bitdo-driver.c Makefile
 
 # The settings app, with the driver inside. Needs Node.js.
 APPFILES = $(wildcard app/*) install.sh uninstall.sh 8bitdo-start
-ipk: dist/8bitdo-driver.ipk
-dist/8bitdo-driver.ipk: all $(APPFILES)
+IPK = dist/8bitdo-driver-$(VERSION).ipk
+ipk: $(IPK)
+$(IPK): all $(APPFILES)
 	rm -rf build/app build/ipk
 	mkdir -p build/app/driver build/ipk dist
 	cp app/* build/app/
@@ -27,6 +28,7 @@ dist/8bitdo-driver.ipk: all $(APPFILES)
 	echo 'var BUNDLED_VERSION = "$(VERSION)";' > build/app/version.js
 	rm build/app/*.bak
 	$(ARES_PACKAGE) --no-minify -o build/ipk build/app
+	rm -f dist/*.ipk
 	mv build/ipk/*.ipk $@
 
 build/e2e: tests/e2e.c
@@ -42,6 +44,7 @@ test-app: ipk
 	mkdir -p build/native
 	$(ZIG) cc $(CFLAGS) -o build/native/8bitdo-driver src/8bitdo-driver.c
 	node tests/app-test.js
+	grep -q "$(IPK)" README.md      # the download link
 	sh tests/install-app-test.sh
 
 clean:
