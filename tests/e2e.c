@@ -543,6 +543,11 @@ static void test_tv(const char *bin)
 	ms(7000);
 	CHECK(!luna_calls("powerOff"), "a controller that goes idle leaves the TV on");
 	CHECK(file_has(waker, "enabled") && file_has(root, "enabled"), "the waiting adapter may wake the TV");
+	struct emu *e2 = plug(1, 0x2dc8, 0x301c, "IDLE", 1, 0x81, 0);
+	char waker2[128];
+	snprintf(waker2, sizeof waker2, "%s", waker);
+	strstr(waker2, "-4/")[1] = '2';
+	CHECK(WAIT(file_has(waker2, "enabled"), 5000) && file_has(waker, "enabled"), "and so may a second one");
 
 	/* turned on while the TV is in standby */
 	tv_power("Active Standby");
@@ -553,7 +558,8 @@ static void test_tv(const char *bin)
 	CHECK(WAIT(luna_calls("power/powerOn") == 1, 6000) && !key(rcu, KEY_POWER), "turning a controller on turns the TV on");
 	CHECK(WAIT(key(rcu, KEY_POWER), 6000), "if that does not help, with the power key");
 	CHECK(WAIT(!key(rcu, KEY_POWER), 1000), "once");
-	CHECK(file_has(root, "disabled"), "and the adapter may not wake the TV now");
+	CHECK(file_has(root, "disabled") && file_has(waker2, "disabled"), "and no adapter may wake the TV now");
+	unplug(e2);
 	tv_power("Active");
 	ms(1500);
 

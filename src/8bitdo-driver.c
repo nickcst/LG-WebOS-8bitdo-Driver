@@ -990,7 +990,7 @@ static void wake_allow(const char *port)
 		}
 		*slash = 0;
 	}
-	if (!was && n_wakers)
+	if (n_wakers > was)
 		logmsg("the adapter on USB %s may wake the TV", port);
 	if (!able) {
 		static int complained;
@@ -999,17 +999,18 @@ static void wake_allow(const char *port)
 	}
 }
 
-/* Called with every scan. port is that of an adapter without a controller, or NULL. */
-static void wake_update(const char *port)
+/* Called with every scan, with the ports of the n adapters without a controller. */
+static void wake_update(char (*ports)[32], int n)
 {
 	int i, used = 0;
 
 	for (i = 0; i < MAX_PADS; i++)
 		used |= pads[i].usb >= 0 || pads[i].evdev >= 0;
-	if (opt_usb_wake && opt_power_on && port && !used && short_sleeps < 3)
-		wake_allow(port);
-	else
+	if (!opt_usb_wake || !opt_power_on || !n || used || short_sleeps >= 3)
 		wake_forbid();
+	else
+		for (i = 0; i < n; i++)
+			wake_allow(ports[i]);
 }
 
 /* Publish whatever changed since the last call. */
@@ -1840,16 +1841,16 @@ static void scan(void)
 	struct dirent **ents;
 	struct usbdev u;
 	char path[PATH_MAX];
-	int n, i, fd;
-
-	char waiting[sizeof u.port] = "";
+	int n, i, fd, n_waiting = 0;
+	char waiting[8][32];
 
 	n = scandir("/sys/bus/usb/devices", &ents, is_usb_dir, versionsort);
 	for (i = 0; i < n; free(ents[i++])) {
 		snprintf(path, sizeof path, "/sys/bus/usb/devices/%s", ents[i]->d_name);
 		if (!read_usbdev(path, &u) && is_ours(&u) && is_idle(&u) && !port_active(u.port)) {
 			idle_before(u.port, 1);
-			strcpy(waiting, u.port);
+			if (n_waiting < 8)
+				snprintf(waiting[n_waiting++], sizeof waiting[0], "%s", u.port);
 		}
 		if (read_usbdev(path, &u) || u.ifnum < 0 || !is_ours(&u) || is_idle(&u) ||
 		    port_active(u.port) || retry_after(&u, 0) > now_ms())
@@ -1860,7 +1861,7 @@ static void scan(void)
 	}
 	if (n >= 0)
 		free(ents);
-	wake_update(waiting[0] ? waiting : NULL);
+	wake_update(waiting, n_waiting);
 	if (!opt_dinput)
 		return;
 	n = scandir("/sys/class/input", &ents, is_event, versionsort);
