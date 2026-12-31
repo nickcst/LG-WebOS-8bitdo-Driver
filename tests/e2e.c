@@ -492,17 +492,28 @@ static void test_tv(const char *bin)
 	static const uint8_t none[20] = { 0, 20 }, home[20] = { 0, 20, 0, 4 }, lb[20] = { 0, 20, 0, 1 }, rb[20] = { 0, 20, 0, 2 },
 		x[20] = { 0, 20, 0, 0x40 };
 	int rcu = plug_rcu(), fd, st;
+	char waker[128] = "", root[128] = "";
 	struct emu *e;
 	pid_t drv;
 
 	remove("/tmp/luna");
 	tv_power("Active Standby");
-	drv = start(bin, "run", "--power-on --power-off --map lb:volup --map rb:mute --map x:voldown");
+	drv = start(bin, "run", "--usb-wake --power-off --map lb:volup --map rb:mute --map x:voldown");
 	/* a controller that is on already when the adapter shows up */
 	e = plug(3, 0x2dc8, 0x310b, "8BitDo Ultimate 2 Wireless", 0, 0x81, 0x02);
 	CHECK(WAIT(npads() == 1 && e->awake, 6000), "controller without a waiting adapter before it");
 	ms(2500);
 	CHECK(!count(rcu, KEY_POWER, 1), "does not turn the TV on");
+	/* find the emulated adapter's hub */
+	for (int i = 1; i < 9 && !root[0]; i++) {
+		char p[128];
+		snprintf(p, sizeof p, "/sys/bus/usb/devices/%d-4/idProduct", i);
+		if (!file_has(p, "310b"))
+			continue;
+		snprintf(waker, sizeof waker, "/sys/bus/usb/devices/%d-4/power/wakeup", i);
+		snprintf(root, sizeof root, "/sys/bus/usb/devices/usb%d/power/wakeup", i);
+	}
+	CHECK(file_has(root, "disabled"), "an adapter with a controller may not wake the TV");
 	fd = open_pad(0);
 	report(e, lb, 20);
 	CHECK(WAIT(key(rcu, KEY_VOLUMEUP), 2000) && !key(fd, BTN_TL), "volume up");
@@ -523,6 +534,7 @@ static void test_tv(const char *bin)
 	e = plug(3, 0x2dc8, 0x301c, "IDLE", 1, 0x81, 0);
 	ms(7000);
 	CHECK(!luna_calls("powerOff"), "a controller that goes idle leaves the TV on");
+	CHECK(file_has(waker, "enabled") && file_has(root, "enabled"), "the waiting adapter may wake the TV");
 
 	/* turned on while the TV is in standby */
 	tv_power("Active Standby");
@@ -533,6 +545,7 @@ static void test_tv(const char *bin)
 	CHECK(WAIT(luna_calls("power/powerOn") == 1, 6000) && !key(rcu, KEY_POWER), "turning a controller on turns the TV on");
 	CHECK(WAIT(key(rcu, KEY_POWER), 6000), "if that does not help, with the power key");
 	CHECK(WAIT(!key(rcu, KEY_POWER), 1000), "once");
+	CHECK(file_has(root, "disabled"), "and the adapter may not wake the TV now");
 	tv_power("Active");
 	ms(1500);
 

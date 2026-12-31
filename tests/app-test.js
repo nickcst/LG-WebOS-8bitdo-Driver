@@ -223,7 +223,10 @@ const check = (ok, what) => { console.log((ok ? 'ok    ' : 'FAIL  ') + what); if
   await row('Controller turns the TV on'); await key('ArrowRight', 'ArrowDown', 'ArrowRight');
   check(await waitOptions(/--power-on --power-off/), 'the TV follows the controller');
   await shot('power');
-  await key('ArrowLeft', 'ArrowUp', 'ArrowLeft');
+  await key('ArrowUp', 'ArrowRight');
+  check(await waitOptions(/--usb-wake --power-off/), 'also from deep sleep');
+  await shot('power');
+  await key('ArrowLeft', 'ArrowLeft', 'ArrowDown', 'ArrowLeft');
   check(await waitOptions(/--rumble 0 --id 1234:abcd$/), 'or not');
   await row('Button layout'); await key('Enter', 'Enter');
   await key('ArrowDown', 'ArrowLeft', 'ArrowLeft');

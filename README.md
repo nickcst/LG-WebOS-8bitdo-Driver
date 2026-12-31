@@ -3,7 +3,7 @@
 Makes 8BitDo controllers work through their 2.4 GHz USB adapter on a **rooted** LG webOS TV.
 Written for a 55QNED85A6C.
 
-> **Status:** version 1.10.1 and its settings app, including rumble, are confirmed working on a 55QNED85A6C with an
+> **Status:** version 1.11.0 and its settings app, including rumble, are confirmed working on a 55QNED85A6C with an
 > 8BitDo adapter that shows up as `2dc8:301c` while idle. Other adapters and several players at once are only
 > tested with emulated adapters.
 
@@ -46,7 +46,7 @@ An LG firmware update can remove root, and the driver with it.
 
 ## Settings app
 
-**[Download version 1.10.1](https://github.com/nickcst/LG-WebOS-8bitdo-Driver/raw/main/dist/8bitdo-driver-1.10.1.ipk)** (.ipk)
+**[Download version 1.11.0](https://github.com/nickcst/LG-WebOS-8bitdo-Driver/raw/main/dist/8bitdo-driver-1.11.0.ipk)** (.ipk)
 
 ![The settings app](docs/app.png)
 
@@ -90,6 +90,7 @@ They replace all options set before. Without `--`, an update keeps the current o
 | `--deadzone N` | Ignore the inner N percent of the sticks (0 to 50) |
 | `--rumble N` | Rumble strength in percent; 0 turns it off |
 | `--power-on` | Turning a controller on turns the TV on. Only possible while the TV's standby keeps the driver running and the USB port powered |
+| `--usb-wake` | The same, and let the adapter wake a TV that is fully asleep, if its USB port has power then. Only while no controller is connected, so that one going to sleep does not turn the TV on |
 | `--power-off` | Turning the controller off by holding Home turns the TV off. A controller that turns itself off does not |
 | `--no-keyboard` | Do not act as the TV remote while the on-screen keyboard is open |
 | `--no-dinput` | Leave adapters in D-input mode alone |

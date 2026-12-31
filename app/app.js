@@ -361,8 +361,8 @@
     add(actionRow('Button layout', set.maps.length ? set.maps.length + (set.maps.length === 1 ? ' button' : ' buttons') + ' changed' :
       'Change any button, L4, R4 and paddles too, or use one for TV volume.', function () { layout(0); }));
     group('TV');
-    add(pickRow('Controller turns the TV on', 'When you turn it on. Needs Quick Start+, and not every TV allows it.',
-      [[false, 'Off'], [true, 'On']], getter('powerOn'), setter('powerOn')));
+    add(pickRow('Controller turns the TV on', 'Needs Quick Start+. Try \u201cAlso asleep\u201d if On does not work; not every TV allows it.',
+      [[false, 'Off'], ['on', 'On'], ['asleep', 'Also asleep']], getter('powerOn'), setter('powerOn')));
     add(pickRow('Controller turns the TV off', 'When you hold its Home button to turn it off, not when it goes to sleep.',
       [[false, 'Off'], [true, 'On']], getter('powerOff'), setter('powerOff')));
     group('Driver');

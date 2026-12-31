@@ -85,6 +85,7 @@ static struct guide opt_guide, opt_guide_hold;
 static int opt_rumble = 100;    /* strength in percent, 0 = not offered to apps */
 static int opt_keyboard = 1;    /* act as the TV remote while the on-screen keyboard is open */
 static int opt_power_on, opt_power_off;        /* the TV follows the controller */
+static int opt_usb_wake;        /* the adapter may end the TV's sleep */
 static int opt_deadzone;        /* percent of the stick's travel */
 static struct { unsigned vid, pid; } extra_ids[MAX_EXTRA_IDS];
 static int n_extra_ids;
@@ -897,6 +898,7 @@ static void remote_repeat(struct pad *p, int64_t now)
 #define IDLE_MIN_MS 5000
 static char tv_state[32];       /* as the TV calls it, without spaces; "" = unknown */
 static int tv_changing;
+static int64_t resumed_at;      /* when the TV last came out of sleep */
 static int64_t power_on_at, power_on_until, power_on_check_at, power_off_at, power_check_at, power_release;        /* 0 = not due */
 
 static int tv_standby(void)
@@ -935,6 +937,77 @@ static int idle_before(const char *port, int waiting)
 		tab[i].since = now;
 	tab[i].seen = now;
 	return 1;
+}
+
+/* ---- Letting the adapter end the TV's sleep. When a controller is turned on, its adapter leaves the
+ * bus and comes back as another device, so the USB ports above it have to be allowed to wake the
+ * TV, too. The same happens when a controller goes to sleep, which must not turn the TV on. The driver
+ * sleeps as well and can not tell the two apart then, so this is only ever allowed while the
+ * adapters wait for a controller: the next thing to happen can only be one being turned on. */
+#define MAX_WAKERS 12
+static char wakers[MAX_WAKERS][256];    /* sysfs files that were "disabled" before */
+static int n_wakers, short_sleeps;
+
+static int wake_write(const char *file, const char *value)
+{
+	int fd = open(file, O_WRONLY | O_CLOEXEC), ok;
+
+	if (fd < 0)
+		return 0;
+	ok = write(fd, value, strlen(value)) > 0;
+	close(fd);
+	return ok;
+}
+
+static void wake_forbid(void)
+{
+	if (n_wakers)
+		logmsg("the adapter can not wake the TV any more");
+	while (n_wakers)
+		wake_write(wakers[--n_wakers], "disabled");
+}
+
+static void wake_allow(const char *port)
+{
+	char link[96], path[PATH_MAX], dir[256], value[16], *slash;
+	int able = 0, was = n_wakers;
+
+	snprintf(link, sizeof link, "/sys/bus/usb/devices/%.31s", port);
+	if (!realpath(link, path))
+		return;
+	/* the adapter, the hubs it is plugged into, and the USB controller */
+	while ((slash = strrchr(path, '/')) && !strncmp(path, "/sys/devices/", 13)) {
+		if (snprintf(dir, sizeof dir - 8, "%s/power", path) < (int)sizeof dir - 8 &&
+		    !sysread(dir, "wakeup", value, sizeof value)) {
+			able |= !strcmp(value, "enabled");
+			strcat(dir, "/wakeup");
+			if (!strcmp(value, "disabled") && n_wakers < MAX_WAKERS && wake_write(dir, "enabled")) {
+				strcpy(wakers[n_wakers++], dir);
+				able = 1;
+			}
+		}
+		*slash = 0;
+	}
+	if (!was && n_wakers)
+		logmsg("the adapter on USB %s may wake the TV", port);
+	if (!able) {
+		static int complained;
+		if (!complained++)
+			logmsg("this TV's USB ports can not wake it");
+	}
+}
+
+/* Called with every scan. port is that of an adapter without a controller, or NULL. */
+static void wake_update(const char *port)
+{
+	int i, used = 0;
+
+	for (i = 0; i < MAX_PADS; i++)
+		used |= pads[i].usb >= 0 || pads[i].evdev >= 0;
+	if (opt_usb_wake && opt_power_on && port && !used && short_sleeps < 3)
+		wake_allow(port);
+	else
+		wake_forbid();
 }
 
 /* Publish whatever changed since the last call. */
@@ -1647,7 +1720,7 @@ static void attach(const struct usbdev *u, int evfd, const char *evname)
 	p->home_since = 0;
 	power_off_at = 0;
 	if (opt_power_on && idle_before(u->port, 0))
-		power_on_at = now_ms() + 1000, power_on_until = now_ms() + 15000;
+		power_on_at = now_ms() + (resumed_at && now_ms() - resumed_at < 15000 ? 0 : 1000), power_on_until = now_ms() + 15000;
 	logmsg("player %d: %04x:%04x \"%s\" on USB %s, %s", p->player, u->vid, u->pid, u->product,
 	       u->port, evfd >= 0 ? "D-input mode" : "X-input mode");
 }
@@ -1762,11 +1835,15 @@ static void scan(void)
 	char path[PATH_MAX];
 	int n, i, fd;
 
+	char waiting[sizeof u.port] = "";
+
 	n = scandir("/sys/bus/usb/devices", &ents, is_usb_dir, versionsort);
 	for (i = 0; i < n; free(ents[i++])) {
 		snprintf(path, sizeof path, "/sys/bus/usb/devices/%s", ents[i]->d_name);
-		if (!read_usbdev(path, &u) && is_ours(&u) && is_idle(&u) && !port_active(u.port))
+		if (!read_usbdev(path, &u) && is_ours(&u) && is_idle(&u) && !port_active(u.port)) {
 			idle_before(u.port, 1);
+			strcpy(waiting, u.port);
+		}
 		if (read_usbdev(path, &u) || u.ifnum < 0 || !is_ours(&u) || is_idle(&u) ||
 		    port_active(u.port) || retry_after(&u, 0) > now_ms())
 			continue;
@@ -1776,6 +1853,7 @@ static void scan(void)
 	}
 	if (n >= 0)
 		free(ents);
+	wake_update(waiting[0] ? waiting : NULL);
 	if (!opt_dinput)
 		return;
 	n = scandir("/sys/class/input", &ents, is_event, versionsort);
@@ -1951,9 +2029,16 @@ static void power_timers(int64_t now)
 	/* the clocks differ by the time the whole TV was suspended */
 	clock_gettime(CLOCK_BOOTTIME, &t);
 	gap = t.tv_sec * 1000LL + t.tv_nsec / 1000000 - now_ms();
-	if (asleep >= 0 && gap - asleep > 2000)
-		logmsg("the TV was suspended for %d s; the driver cannot see controllers then",
-		       (int)((gap - asleep) / 1000));
+	if (asleep >= 0 && gap - asleep > 2000) {
+		int slept = (gap - asleep) / 1000;
+		logmsg("the TV was suspended for %d s", slept);
+		luna("com.webos.service.tvpower/power/getPowerOnReason", "{}");
+		resumed_at = now;
+		if (power_on_at)
+			power_on_at = now;      /* before it goes back to sleep */
+		if (n_wakers && slept < 10 && ++short_sleeps == 3)
+			logmsg("the TV does not stay asleep while the adapter may wake it");
+	}
 	asleep = gap;
 
 	if (power_release && now >= power_release) {
@@ -2116,6 +2201,7 @@ static int run(void)
 				pad_requests(p);
 		}
 	}
+	wake_forbid();
 	for (i = 0; i < N_WATCHES; i++)
 		watch_stop(&watches[i]);
 	for (i = 0; i < MAX_PADS; i++) {
@@ -2465,6 +2551,7 @@ static void usage(void)
 	      "  --home-button     same as --guide home\n"
 	      "  --no-rumble       same as --rumble 0\n"
 	      "  --power-on        turning a controller on turns the TV on, if its standby allows that\n"
+	      "  --usb-wake        the same, and let the adapter wake a TV that is fully asleep\n"
 	      "  --power-off       turning the controller off by holding Home turns the TV off\n"
 	      "  --no-keyboard     do not act as the TV remote while the on-screen keyboard is open\n"
 	      "  --no-dinput       leave adapters in D-input mode alone\n"
@@ -2561,7 +2648,7 @@ static int parse_options(int argc, char **argv)
 	verbose = opt_all = opt_swap = opt_deadzone = n_extra_ids = n_maps = 0;
 	remapped = 0;
 	opt_dinput = opt_keyboard = 1;
-	opt_power_on = opt_power_off = 0;
+	opt_power_on = opt_power_off = opt_usb_wake = 0;
 	opt_rumble = 100;
 	opt_guide.kind = opt_guide_hold.kind = GUIDE_PASS;
 	identity = IDENTITIES;
@@ -2595,6 +2682,8 @@ static int parse_options(int argc, char **argv)
 			opt_dinput = 0;
 		} else if (!strcmp(a, "--power-on")) {
 			opt_power_on = 1;
+		} else if (!strcmp(a, "--usb-wake")) {
+			opt_power_on = opt_usb_wake = 1;
 		} else if (!strcmp(a, "--power-off")) {
 			opt_power_off = 1;
 		} else if (!strcmp(a, "--no-keyboard")) {

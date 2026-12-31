@@ -17,7 +17,8 @@ var Options = (function () {
       case '--guide-hold': s.guideHold = w[++i]; break;
       case '--home-button': s.guide = 'home'; break;
       case '--swap-ab': s.swap = true; break;
-      case '--power-on': s.powerOn = true; break;
+      case '--power-on': s.powerOn = s.powerOn || 'on'; break;
+      case '--usb-wake': s.powerOn = 'asleep'; break;
       case '--power-off': s.powerOff = true; break;
       case '--deadzone': s.deadzone = +w[++i]; break;
       case '--rumble': s.rumble = +w[++i]; break;
@@ -41,7 +42,7 @@ var Options = (function () {
     if (s.swap) w.push('--swap-ab');
     if (s.deadzone) w.push('--deadzone', s.deadzone);
     if (s.rumble !== 100) w.push('--rumble', s.rumble);
-    if (s.powerOn) w.push('--power-on');
+    if (s.powerOn) w.push(s.powerOn === 'asleep' ? '--usb-wake' : '--power-on');
     if (s.powerOff) w.push('--power-off');
     s.maps.forEach(function (m) { w.push('--map', m.from + ':' + m.to); });
     return w.concat(s.other).join(' ');
