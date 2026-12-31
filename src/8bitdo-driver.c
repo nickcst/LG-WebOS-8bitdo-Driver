@@ -278,6 +278,34 @@ static int is_idle(const struct usbdev *u)
 	return strcasestr(u->product, "idle") != NULL;
 }
 
+/* Older 8BitDo controllers have Home on BTN_C in D-input mode. Newer ones have it on BTN_MODE,
+ * and L4, R4 or a paddle on BTN_C. */
+static int home_on_c(unsigned pid)
+{
+	static const uint16_t old[] = { 0x0651, 0x2865, 0x3820, 0x5006, 0x6000, 0x6001, 0x6002,
+					0x6100, 0x6101, 0x6102, 0x9015 };
+	int i;
+
+	for (i = 0; i < (int)(sizeof old / sizeof *old); i++)
+		if (old[i] == pid)
+			return 1;
+	return 0;
+}
+
+/* Controllers that report L4 and R4 in byte 10 of their D-input report. 2: with firmware that
+ * sends reports of LONG_REPORT bytes, they also take a rumble command. */
+#define LONG_REPORT 34
+static int raw_support(unsigned pid)
+{
+	switch (pid) {
+	case 0x6011: case 0x6012: case 0x2067:          /* Ultimate 2, Ultimate 3C+ */
+		return 2;
+	case 0x6003: case 0x6006: case 0x6009:          /* Pro 2, Pro 3 */
+		return 1;
+	}
+	return 0;
+}
+
 /* ------------------------------------------------------------------ virtual pads */
 
 /* Inputs of one controller. Sticks are -32768..32767 with down/right positive, triggers 0..255. */
@@ -345,16 +373,18 @@ static const struct button { const char *name; int to, value; } BUTTONS[] = {
 
 /* Buttons a standard pad does not have (L4, R4, paddles) are named by where they appear,
  * because that differs between models: "x14.0" is byte 14, bit 0 of an X-input report,
- * "k2c0" the kernel's key code 0x2c0 in D-input mode. */
+ * "k2c0" the kernel's key code 0x2c0 in D-input mode, and "r10.0" byte 10, bit 0 of a D-input
+ * report, for buttons that the kernel does not know. */
 #define MAX_MAPS 32
 struct source {
-	char kind;              /* 'x' or 'k', or 'b' for a standard button */
+	char kind;              /* 'x', 'k' or 'r', or 'b' for a standard button */
 	uint16_t pos;           /* byte * 8 + bit, key code, or index in BUTTONS */
 };
 static struct { struct source from; int to; } maps[MAX_MAPS];     /* to: in BUTTONS, or -1 */
 static int n_maps;
 static uint32_t remapped;       /* bit per BUTTONS entry: it is the source of a map */
 #define XINPUT_LEN 20
+#define RAW_POS (10 * 8)        /* where L4 and R4 are in the reports of raw_support() models */
 /* Bits of the X-input report without a defined meaning. */
 #define SPARE_BIT(pos) ((pos) == 3 * 8 + 3 || ((pos) >= 14 * 8 && (pos) < XINPUT_LEN * 8))
 
@@ -410,6 +440,11 @@ struct pad {
 	uint8_t has_abs[ABS_CNT];
 	uint8_t held[KEY_CNT / 8 + 1];
 	int dropped;            /* reload the full state at the next report */
+	int c_is_home;          /* BTN_C is the Guide button */
+	int raw;                /* the same device's hidraw node, or -1 */
+	int raw_rumble;         /* the controller may take a rumble command there */
+	int raw_long;           /* its reports are the long ones */
+	uint8_t raw_bits, raw_mask;     /* L4 and R4 from there; which of them to use */
 };
 
 static struct pad pads[MAX_PADS];
@@ -543,8 +578,8 @@ static void note_extra(char kind, int pos)
 	if (last && now - last < 200)   /* bits that flicker are not buttons */
 		return;
 	last = now;
-	if (kind == 'x')
-		snprintf(name, sizeof name, "x%d.%d", pos / 8, pos % 8);
+	if (kind != 'k')
+		snprintf(name, sizeof name, "%c%d.%d", kind, pos / 8, pos % 8);
 	else
 		snprintf(name, sizeof name, "k%x", pos);
 	if ((f = fopen(EXTRA_FILE ".new", "w"))) {
@@ -859,11 +894,12 @@ static void xinput_reap(struct pad *p)
 		p->dead = 1;
 }
 
-static void xinput_motors(struct pad *p, int64_t now)
+/* What the motors should do now: strong and weak, 0..255. */
+static void motor_levels(struct pad *p, int64_t now, uint8_t *want)
 {
-	uint8_t want[2] = { 0, 0 };
 	int i;
 
+	want[0] = want[1] = 0;
 	for (i = 0; i < MAX_EFFECTS; i++) {
 		struct effect *f = &p->fx[i];
 		if (f->ends > 0 && now >= f->ends)
@@ -877,6 +913,13 @@ static void xinput_motors(struct pad *p, int64_t now)
 	}
 	want[0] = want[0] * opt_rumble / 100;
 	want[1] = want[1] * opt_rumble / 100;
+}
+
+static void xinput_motors(struct pad *p, int64_t now)
+{
+	uint8_t want[2];
+
+	motor_levels(p, now, want);
 	if (p->out.busy || p->step >= 0 || p->dead || !memcmp(want, p->motor, 2))
 		return;
 	uint8_t pkt[8] = { 0, 8, 0, want[0], want[1], 0, 0, 0 };
@@ -998,7 +1041,7 @@ static int stick(const struct pad *p, int code)
 
 /* 8BitDo's D-input layout: right stick on Z/RZ, triggers on BRAKE/GAS (SDL's controller
  * database lists the same for every model). Buttons already use the expected codes, except
- * that some models put Home on BTN_C. */
+ * for home_on_c(). */
 static void dinput_publish(struct pad *p)
 {
 	int rxy = p->has_abs[ABS_RX] && p->has_abs[ABS_RY], i;
@@ -1009,10 +1052,13 @@ static void dinput_publish(struct pad *p)
 
 	for (i = 0; i < N_KEYS; i++)
 		s[i] = BIT(p->held, src[i]);
-	s[K_MODE] |= BIT(p->held, BTN_C);
+	if (p->c_is_home)
+		s[K_MODE] |= BIT(p->held, BTN_C);
 	p->mapped = 0;
 	for (i = 0; i < n_maps; i++)
-		if (maps[i].from.kind == 'k' && BIT(p->held, maps[i].from.pos))
+		if ((maps[i].from.kind == 'k' && BIT(p->held, maps[i].from.pos) &&
+		     !(maps[i].from.pos == BTN_C && p->c_is_home)) ||
+		    (maps[i].from.kind == 'r' && p->raw_bits >> (maps[i].from.pos - RAW_POS) & 1))
 			p->mapped |= 1u << i;
 	s[A_X] = stick(p, ABS_X);
 	s[A_Y] = stick(p, ABS_Y);
@@ -1040,10 +1086,10 @@ static void dinput_sync(struct pad *p)
 	dinput_publish(p);
 }
 
-/* Not one of the buttons dinput_publish() uses. BTN_Z, which 8BitDo leaves out, counts. */
-static int is_extra_key(int code)
+/* Not one of the buttons dinput_publish() uses. */
+static int is_extra_key(const struct pad *p, int code)
 {
-	return code == BTN_Z || code < BTN_A || (code > BTN_THUMBR &&
+	return code == BTN_Z || (code == BTN_C && !p->c_is_home) || code < BTN_A || (code > BTN_THUMBR &&
 		(code < BTN_DPAD_UP || code > BTN_DPAD_RIGHT));
 }
 
@@ -1069,7 +1115,7 @@ static void dinput_read(struct pad *p)
 				p->dropped = 0;
 			} else if (e->type == EV_KEY && e->code < KEY_CNT) {
 				uint8_t m = 1 << (e->code % 8);
-				if (e->value == 1 && is_extra_key(e->code))
+				if (e->value == 1 && is_extra_key(p, e->code))
 					note_extra('k', e->code);
 				if (e->value)
 					p->held[e->code / 8] |= m;
@@ -1082,6 +1128,69 @@ static void dinput_read(struct pad *p)
 	}
 	if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR))
 		p->dead = 1;
+}
+
+/* L4 and R4 of raw_support() models. Everything else comes from the event device. */
+static void raw_read(struct pad *p)
+{
+	uint8_t d[64], bits;
+	int n;
+
+	while ((n = read(p->raw, d, sizeof d)) > 0) {
+		if (n <= RAW_POS / 8 || (d[0] != 1 && d[0] != 3 && d[0] != 4))
+			continue;
+		p->raw_long |= n >= LONG_REPORT;
+		bits = d[RAW_POS / 8] & p->raw_mask;
+		if (bits == p->raw_bits)
+			continue;
+		if (bits & ~p->raw_bits)
+			note_extra('r', RAW_POS + !(bits & ~p->raw_bits & 1));
+		p->raw_bits = bits;
+		dinput_publish(p);
+	}
+	if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) {
+		close(p->raw);          /* the event device tells whether the adapter is gone */
+		p->raw = -1;
+	}
+}
+
+/* Rumble for raw_support() models. */
+static void raw_motors(struct pad *p, int64_t now)
+{
+	uint8_t want[2];
+
+	motor_levels(p, now, want);
+	if (!p->raw_rumble || !p->raw_long || p->rumble_failed || !memcmp(want, p->motor, 2))
+		return;
+	uint8_t pkt[5] = { 5, want[0], want[1], 0, 0 };
+	if (!p->rumbled++)
+		logmsg("player %d: first rumble, motors %d and %d", p->player, want[0], want[1]);
+	memcpy(p->motor, want, 2);
+	if (write(p->raw, pkt, sizeof pkt) != sizeof pkt) {
+		logmsg("player %d: rumble: %s", p->player, strerror(errno));
+		p->rumble_failed = 1;   /* a failing write can take seconds */
+	}
+}
+
+/* Open the hidraw node that belongs to an event device; -1 if there is none. */
+static int open_hidraw(const char *evname)
+{
+	char dir[128], sys[PATH_MAX], node[64];
+	struct dirent **ents;
+	int n, i, fd = -1;
+
+	snprintf(dir, sizeof dir, "/sys/class/input/%.31s/device/device/hidraw", evname);
+	n = scandir(dir, &ents, NULL, alphasort);
+	for (i = 0; i < n; free(ents[i++])) {
+		if (fd >= 0 || strncmp(ents[i]->d_name, "hidraw", 6))
+			continue;
+		snprintf(sys, sizeof sys, "%s/%.31s", dir, ents[i]->d_name);
+		snprintf(node, sizeof node, "/dev/%.31s", ents[i]->d_name);
+		fd = open_node(node, sysdev(sys), "hidraw", O_RDWR | O_NONBLOCK);
+	}
+	if (n >= 0)
+		free(ents);
+	return fd;
 }
 
 /* Is this event device a gamepad? Opens it; returns the fd or -1. */
@@ -1103,10 +1212,10 @@ static int open_gamepad(const char *evname)
 	return -1;
 }
 
-static int dinput_attach(struct pad *p, int fd, const char *evname)
+static int dinput_attach(struct pad *p, int fd, const char *evname, unsigned pid)
 {
-	uint8_t abs[ABS_CNT / 8 + 1] = { 0 };
-	int i;
+	uint8_t abs[ABS_CNT / 8 + 1] = { 0 }, keys[KEY_CNT / 8 + 1] = { 0 };
+	int i, known = 0;
 
 	if (ioctl(fd, EVIOCGRAB, 1)) {
 		static int complained;
@@ -1120,6 +1229,18 @@ static int dinput_attach(struct pad *p, int fd, const char *evname)
 	p->evdev = fd;
 	p->dead = 0;
 	memset(p->held, 0, sizeof p->held);
+	p->c_is_home = home_on_c(pid);
+	p->raw_long = p->raw_bits = 0;
+	p->rumbled = p->rumble_failed = 0;
+	memset(p->motor, 0, sizeof p->motor);
+	if (raw_support(pid) && (p->raw = open_hidraw(evname)) < 0)
+		logmsg("player %d: no hidraw device: L4, R4 and rumble may be missing", p->player);
+	p->raw_rumble = p->raw >= 0 && raw_support(pid) == 2;
+	/* where the kernel knows L4 and R4 as buttons, they come from there */
+	ioctl(fd, EVIOCGBIT(EV_KEY, sizeof keys), keys);
+	for (i = BTN_TRIGGER_HAPPY; i < KEY_CNT; i++)
+		known |= BIT(keys, i);
+	p->raw_mask = known ? 0 : 3;
 	/* Until the adapter's first report the kernel says 0 for every axis, which for a stick
 	 * means pushed to the corner. Start neutral and load the real state with that report. */
 	for (i = 0; i < ABS_CNT; i++) {
@@ -1231,7 +1352,14 @@ static void detach(struct pad *p)
 		xinput_detach(p);
 	if (p->evdev >= 0)
 		close(p->evdev);
-	p->evdev = -1;
+	if (p->raw >= 0) {
+		static const uint8_t off[5] = { 5 };
+		if ((p->motor[0] || p->motor[1]) && !p->dead && !p->rumble_failed &&
+		    write(p->raw, off, sizeof off) < 0) { }
+		close(p->raw);
+	}
+	p->evdev = p->raw = -1;
+	p->raw_bits = p->raw_rumble = 0;
 	memset(p->state, 0, sizeof p->state);
 	p->mapped = 0;
 	memset(p->spare, 0, sizeof p->spare);
@@ -1244,7 +1372,7 @@ static void detach(struct pad *p)
 static void attach(const struct usbdev *u, int evfd, const char *evname)
 {
 	struct pad *p = slot_for(u->port);
-	int fresh, err;
+	int fresh, err, rumble = opt_rumble && (evfd < 0 || raw_support(u->pid) == 2);
 
 	if (!p) {
 		if (evfd >= 0)
@@ -1252,15 +1380,17 @@ static void attach(const struct usbdev *u, int evfd, const char *evname)
 		return;
 	}
 	/* The pad has to exist before the kernel's own one goes away, so that apps which look
-	 * at gamepads only while one is present never see an empty list. Every pad offers rumble
-	 * except those created for a D-input adapter, which has no known rumble command. */
+	 * at gamepads only while one is present never see an empty list. It offers rumble unless
+	 * it is for a D-input adapter without a known rumble command. */
+	if (p->ufd >= 0 && rumble && !p->rumble_ok)
+		pad_destroy(p);         /* the controller came back in a mode with rumble */
 	fresh = p->ufd < 0;
-	if (fresh && pad_create(p, u->port, opt_rumble && evfd < 0)) {
+	if (fresh && pad_create(p, u->port, rumble)) {
 		if (evfd >= 0)
 			close(evfd);
 		return;
 	}
-	err = evfd >= 0 ? dinput_attach(p, evfd, evname) : xinput_attach(p, u);
+	err = evfd >= 0 ? dinput_attach(p, evfd, evname, u->pid) : xinput_attach(p, u);
 	if (err) {
 		if (evfd >= 0)
 			close(evfd);
@@ -1323,6 +1453,59 @@ static int64_t retry_after(const struct usbdev *u, int set)
 	return i < 8 ? tab[i].until : 0;
 }
 
+/* An adapter named "IDLE" normally has no controller. But some may keep that name in D-input mode,
+ * so watch what the kernel makes of it: once a button is pressed, it is in use. */
+static int idle_in_use(const struct usbdev *u, const char *evname)
+{
+	static struct { int bus, dev, fd, used; } tab[MAX_PADS];
+	static int next;
+	struct event ev[32];
+	int i, j, n, fd;
+
+	for (i = 0; i < MAX_PADS; i++)
+		if (tab[i].bus == u->bus && tab[i].dev == u->dev)
+			break;
+	if (i == MAX_PADS) {
+		if ((fd = open_gamepad(evname)) < 0)
+			return 0;
+		i = next++ % MAX_PADS;
+		if (tab[i].bus && !tab[i].used)
+			close(tab[i].fd);
+		tab[i].bus = u->bus;
+		tab[i].dev = u->dev;
+		tab[i].fd = fd;
+		tab[i].used = 0;
+	}
+	if (tab[i].used)
+		return 1;
+	while ((n = read(tab[i].fd, ev, sizeof ev)) > 0)
+		for (j = 0; j < n / (int)sizeof *ev; j++)
+			tab[i].used |= (ev[j].type == EV_KEY && ev[j].value == 1) ||
+				       (ev[j].type == EV_SYN && ev[j].code == SYN_DROPPED);
+	if (tab[i].used)
+		close(tab[i].fd);
+	return tab[i].used;
+}
+
+/* Does the running driver use this "idle" adapter after all? */
+static int idle_grabbed(const struct usbdev *u)
+{
+	struct dirent **ents;
+	struct usbdev e;
+	int n = scandir("/sys/class/input", &ents, is_event, versionsort), i, fd, found = 0;
+
+	for (i = 0; i < n; free(ents[i++])) {
+		if (found || event_usbdev(ents[i]->d_name, &e) || e.bus != u->bus || e.dev != u->dev ||
+		    (fd = open_gamepad(ents[i]->d_name)) < 0)
+			continue;
+		found = ioctl(fd, EVIOCGRAB, 1) && errno == EBUSY;
+		close(fd);
+	}
+	if (n >= 0)
+		free(ents);
+	return found;
+}
+
 static void scan(void)
 {
 	struct dirent **ents;
@@ -1346,8 +1529,9 @@ static void scan(void)
 		return;
 	n = scandir("/sys/class/input", &ents, is_event, versionsort);
 	for (i = 0; i < n; free(ents[i++])) {
-		if (event_usbdev(ents[i]->d_name, &u) || u.ifnum >= 0 || !is_ours(&u) || is_idle(&u) ||
-		    port_active(u.port) || retry_after(&u, 0) > now_ms())
+		if (event_usbdev(ents[i]->d_name, &u) || u.ifnum >= 0 || !is_ours(&u) ||
+		    port_active(u.port) || retry_after(&u, 0) > now_ms() ||
+		    (is_idle(&u) && !idle_in_use(&u, ents[i]->d_name)))
 			continue;
 		if ((fd = open_gamepad(ents[i]->d_name)) < 0)
 			continue;
@@ -1399,7 +1583,7 @@ static int run(void)
 	}
 	for (i = 0; i < MAX_PADS; i++) {
 		pads[i].player = i + 1;
-		pads[i].ufd = pads[i].usb = pads[i].evdev = -1;
+		pads[i].ufd = pads[i].usb = pads[i].evdev = pads[i].raw = -1;
 	}
 	signal(SIGTERM, on_signal);
 	signal(SIGINT, on_signal);
@@ -1410,7 +1594,7 @@ static int run(void)
 	logmsg("8bitdo-driver %s started", VERSION);
 
 	while (!stopping) {
-		struct pollfd pfd[1 + 2 * MAX_PADS];
+		struct pollfd pfd[1 + 3 * MAX_PADS];
 		int64_t now = now_ms();
 		int timeout = SCAN_MS, n;
 
@@ -1429,6 +1613,8 @@ static int run(void)
 			now = now_ms();
 			if (p->usb >= 0)
 				xinput_timers(p, now);
+			else if (p->raw >= 0 && !p->dead)
+				raw_motors(p, now);
 			if (p->dead)
 				detach(p), p->dead = 0;
 			if (p->ufd >= 0 && p->expires && now >= p->expires)
@@ -1438,19 +1624,20 @@ static int run(void)
 				timeout = timeout < 20 ? timeout : 20;
 			}
 			/* usbfs signals finished transfers with POLLOUT, a lost device with POLLHUP */
-			pfd[1 + 2 * i] = (struct pollfd){ .fd = p->usb >= 0 ? p->usb : p->evdev,
+			pfd[1 + 3 * i] = (struct pollfd){ .fd = p->usb >= 0 ? p->usb : p->evdev,
 							  .events = p->usb >= 0 ? POLLOUT : POLLIN };
-			pfd[2 + 2 * i] = (struct pollfd){ .fd = p->ufd, .events = POLLIN };
-			if (p->usb >= 0) {
+			pfd[2 + 3 * i] = (struct pollfd){ .fd = p->ufd, .events = POLLIN };
+			pfd[3 + 3 * i] = (struct pollfd){ .fd = p->raw, .events = POLLIN };
+			if (p->usb >= 0 && (p->out.busy || p->in_retry))
+				timeout = timeout < 100 ? timeout : 100;
+			if (p->usb >= 0 || p->raw >= 0) {
 				int j;
-				if (p->out.busy || p->in_retry)
-					timeout = timeout < 100 ? timeout : 100;
 				for (j = 0; j < MAX_EFFECTS; j++)
 					if (p->fx[j].ends > 0)
 						timeout = timeout < 10 ? timeout : 10;
 			}
 		}
-		n = poll(pfd, 1 + 2 * MAX_PADS, timeout);
+		n = poll(pfd, 1 + 3 * MAX_PADS, timeout);
 		if (n <= 0)
 			continue;
 		if (pfd[0].revents) {
@@ -1460,16 +1647,18 @@ static int run(void)
 		}
 		for (i = 0; i < MAX_PADS; i++) {
 			struct pad *p = &pads[i];
-			if (pfd[1 + 2 * i].revents) {
+			if (pfd[1 + 3 * i].revents) {
 				if (p->usb >= 0) {
 					xinput_reap(p);
-					if (pfd[1 + 2 * i].revents & (POLLHUP | POLLERR | POLLNVAL))
+					if (pfd[1 + 3 * i].revents & (POLLHUP | POLLERR | POLLNVAL))
 						p->dead = 1;
 				} else if (p->evdev >= 0) {
 					dinput_read(p);
 				}
 			}
-			if (pfd[2 + 2 * i].revents & POLLIN)
+			if (pfd[3 + 3 * i].revents && p->raw >= 0)
+				raw_read(p);
+			if (pfd[2 + 3 * i].revents & POLLIN)
 				pad_requests(p);
 		}
 	}
@@ -1541,7 +1730,9 @@ static int probe(void)
 			continue;
 		if (is_ours(&u)) {
 			found = 1;
-			if (is_idle(&u))
+			if (is_idle(&u) && idle_grabbed(&u))
+				verdict = "8BitDo adapter in HID (D-input) mode: in use by the driver", usable = 1;
+			else if (is_idle(&u))
 				verdict = "8BitDo adapter, IDLE: no controller connected to it";
 			else if (u.ifnum >= 0)
 				verdict = "8BitDo adapter in X-input mode: supported", usable = 1;
@@ -1617,7 +1808,7 @@ static int status(void)
 		json_str(u.port);
 		printf(",\"id\":\"%04x:%04x\",\"product\":", u.vid, u.pid);
 		json_str(u.product);
-		printf(",\"state\":\"%s\"}", is_idle(&u) ? "idle" : u.ifnum >= 0 ? "xinput" :
+		printf(",\"state\":\"%s\"}", is_idle(&u) && !idle_grabbed(&u) ? "idle" : u.ifnum >= 0 ? "xinput" :
 		       u.hid ? "dinput" : "unsupported");
 	}
 	if (n >= 0)
@@ -1813,7 +2004,7 @@ static void usage(void)
 	      "  --map FROM:TO     make button FROM act as TO; repeatable. Buttons: a b x y lb rb lt rt back\n"
 	      "                    start guide l3 r3 up down left right. TO can also be none. For an extra\n"
 	      "                    button (L4, R4, paddle), FROM is the name the log shows when it is\n"
-	      "                    pressed, e.g. x14.0 or k2c0\n"
+	      "                    pressed, e.g. x14.0, k132 or r10.0\n"
 	      "  --home-button     same as --guide home\n"
 	      "  --no-rumble       same as --rumble 0\n"
 	      "  --no-dinput       leave adapters in D-input mode alone\n"
@@ -1858,6 +2049,9 @@ static int add_map(const char *s)
 	else if (sscanf(s, "x%2u.%1u%n", &byte, &bit, &len) == 2 && s + len == to && bit < 8 &&
 		 SPARE_BIT(byte * 8 + bit))
 		from = (struct source){ 'x', byte * 8 + bit };
+	else if (sscanf(s, "r%2u.%1u%n", &byte, &bit, &len) == 2 && s + len == to &&
+		 byte == RAW_POS / 8 && bit < 2)
+		from = (struct source){ 'r', byte * 8 + bit };
 	else if (sscanf(s, "k%3x%n", &code, &len) == 1 && s + len == to && code < KEY_CNT)
 		from = (struct source){ 'k', code };
 	else
@@ -1976,7 +2170,7 @@ static void reload(void)
 		}
 		strcpy(port, p->port);
 		pad_destroy(p);
-		if (pad_create(p, port, p->usb >= 0 && opt_rumble))
+		if (pad_create(p, port, (p->usb >= 0 || p->raw_rumble) && opt_rumble))
 			p->dead = 1;    /* attach it again */
 		p->expires = expires;
 	}

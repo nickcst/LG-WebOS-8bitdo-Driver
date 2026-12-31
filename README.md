@@ -3,7 +3,7 @@
 Makes 8BitDo controllers work through their 2.4 GHz USB adapter on a **rooted** LG webOS TV.
 Written for a 55QNED85A6C.
 
-> **Status:** version 1.7.0 and its settings app, including rumble, are confirmed working on a 55QNED85A6C with an
+> **Status:** version 1.8.0 and its settings app, including rumble, are confirmed working on a 55QNED85A6C with an
 > 8BitDo adapter that shows up as `2dc8:301c` while idle. Other adapters and several players at once are only
 > tested with emulated adapters.
 
@@ -46,7 +46,7 @@ An LG firmware update can remove root, and the driver with it.
 
 ## Settings app
 
-**[Download version 1.7.0](https://github.com/nickcst/LG-WebOS-8bitdo-Driver/raw/main/dist/8bitdo-driver-1.7.0.ipk)** (.ipk)
+**[Download version 1.8.0](https://github.com/nickcst/LG-WebOS-8bitdo-Driver/raw/main/dist/8bitdo-driver-1.8.0.ipk)** (.ipk)
 
 ![The settings app](docs/app.png)
 
@@ -65,9 +65,11 @@ you choose "Remove driver" in the app or run `uninstall.sh`.
 
 ![The controller test](docs/test.png)
 
-**L4, R4 and paddles:** in the button layout, choose the button and press it when asked. This works only
-if the controller sends the button to the TV, which many models do not do in X-input mode. The app
-tells you if nothing arrives.
+**L4, R4 and paddles:** in the button layout, choose the button and press it when asked. In
+X-input mode the controller usually turns these into standard buttons itself, so the TV cannot tell
+them apart. They are separate in D-input mode: turn the controller off, then hold B while turning it on
+(on models that support this with the 2.4 GHz adapter; it may need current 8BitDo firmware, and some
+controllers go back to X-input the next time they are turned on).
 
 ## Options
 
@@ -79,7 +81,7 @@ They replace all options set before. Without `--`, an update keeps the current o
 | `--pad TYPE` | Controller that apps see: `series` (default), `360`, `dualsense`, `ds4` or `switch` |
 | `--guide ACTION` | Short press of the Guide (Xbox) button: `pass` leaves it to the TV (default), `home` opens the Home screen, including one picked in [Home Chooser](https://github.com/webosbrew/home-chooser), `app:ID` opens an app, `button:NAME` acts as another button, `off` does nothing |
 | `--guide-hold ACTION` | The same for a long press (0.4 seconds or more). The default, `pass`, sends it to the app in use, for example to open a streaming app's menu. |
-| `--map FROM:TO` | Make a button act as another one; repeatable. Buttons: `a b x y lb rb lt rt back start guide l3 r3 up down left right`; `TO` can also be `none`. For an extra button, `FROM` is the name the log shows when it is pressed, such as `x14.0` or `k2c0`. |
+| `--map FROM:TO` | Make a button act as another one; repeatable. Buttons: `a b x y lb rb lt rt back start guide l3 r3 up down left right`; `TO` can also be `none`. For an extra button, `FROM` is the name the log shows when it is pressed, such as `x14.0`, `k132` or `r10.0`. |
 | `--swap-ab` | Swap A with B and X with Y |
 | `--deadzone N` | Ignore the inner N percent of the sticks (0 to 50) |
 | `--rumble N` | Rumble strength in percent; 0 turns it off |
@@ -115,8 +117,8 @@ and republishes the input through uinput. It recognises adapters by vendor and i
 reads endpoints from the descriptors, so it is not tied to one model.
 
 In D-input mode the kernel already decodes the input but with a layout apps do not expect, so the
-driver grabs that device and remaps it. The original stays visible, though silent, and rumble is not
-available, so X-input mode is the better choice.
+driver grabs that device and remaps it. The original stays visible, though silent. Rumble
+works in X-input mode, and in D-input mode only on the Ultimate 2 and Ultimate 3C+ with firmware that supports it.
 
 Not supported: Switch mode, and 8BitDo's Xbox-licensed models, which use a different protocol.
 
