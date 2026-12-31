@@ -3,7 +3,7 @@
 #   8bitdo-start start|stop|restart
 #   8bitdo-start status              state and options as JSON, for the settings app
 #   8bitdo-start test|rumble ...     for the controller test, see the driver's usage
-#   8bitdo-start set [options]       check and save the driver's options, then restart it
+#   8bitdo-start set [options]       check, save and apply the driver's options
 DIR=$(cd "$(dirname "$0")" && pwd)
 PIDFILE=/tmp/8bitdo-driver.pid
 LOG=/tmp/8bitdo-driver.log
@@ -16,7 +16,7 @@ start() {
 	running && return
 	# options holds plain words, checked by install.sh or "set"
 	# shellcheck disable=SC2046
-	"$DIR/8bitdo-driver" run $(cat "$DIR/options" 2>/dev/null) >>$LOG 2>&1 </dev/null &
+	OPTIONS_FILE="$DIR/options" "$DIR/8bitdo-driver" run $(cat "$DIR/options" 2>/dev/null) >>$LOG 2>&1 </dev/null &
 	echo $! > $PIDFILE
 }
 stop() {
@@ -44,8 +44,7 @@ set)
 	# shellcheck disable=SC2048,SC2086
 	"$DIR/8bitdo-driver" check $* >/dev/null 2>&1 || { echo "invalid options: $*" >&2; exit 2; }
 	echo "$*" > "$DIR/options.new" && mv "$DIR/options.new" "$DIR/options" || exit 1
-	stop
-	start
+	if running; then kill -HUP "$pid"; else start; fi       # keeps the controller connected
 	;;
 *) echo "usage: $0 start|stop|restart|status|test|rumble|set [options]" >&2; exit 2 ;;
 esac

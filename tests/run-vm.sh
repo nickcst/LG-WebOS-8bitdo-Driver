@@ -5,24 +5,27 @@ set -e
 cd "$(dirname "$0")/.."
 KVER=${KVER:-6.8.0-163}
 POOL=http://ports.ubuntu.com/ubuntu-ports/pool/main
-KROOT=${KROOT:-build/kroot}
+KROOT=${KROOT:-build/kroot-$KVER}
+B=build/vm-$KVER               # so that runs with different kernels do not get in each other's way
+mkdir -p "$B"
 if [ ! -d "$KROOT" ]; then
-	mkdir -p build/debs
+	mkdir -p $B/debs
 	for f in l/linux/linux-image-unsigned-$KVER-generic_$KVER.${KVER##*-}_arm64.deb \
 	         l/linux/linux-modules-$KVER-generic_$KVER.${KVER##*-}_arm64.deb \
 	         l/linux/linux-modules-extra-$KVER-generic_$KVER.${KVER##*-}_arm64.deb \
 	         b/busybox/busybox-static_1.36.1-6ubuntu3.1_arm64.deb; do
-		curl -sSf -o "build/debs/$(basename "$f")" "$POOL/$f"
-		dpkg-deb -x "build/debs/$(basename "$f")" "$KROOT"
+		curl -sSf -o "$B/debs/$(basename "$f")" "$POOL/$f"
+		dpkg-deb -x "$B/debs/$(basename "$f")" "$KROOT"
 	done
 fi
-R=build/initramfs
+R=$B/initramfs
 rm -rf $R
 M=$R/lib/modules/$KVER-generic
 mkdir -p $R/bin $R/dev $R/proc $R/sys $R/tmp $M
 SRC=$KROOT/lib/modules/$KVER-generic
 for m in usbip-core vhci-hcd hid usbhid hid-generic ff-memless xpad joydev; do
-	zstd -dqf "$(find "$SRC" -name "$m.ko.zst")" -o "$M/$m.ko"
+	f=$(find "$SRC" -name "$m.ko*")
+	case $f in *.zst) zstd -dqf "$f" -o "$M/$m.ko" ;; ?*) cp "$f" "$M/$m.ko" ;; esac    # may be built in
 done
 cp "$SRC/modules.order" "$SRC/modules.builtin" "$M/"
 depmod -b $R "$KVER-generic"
@@ -53,20 +56,20 @@ sh /repo/tests/install-test.sh
 poweroff -f
 INIT
 chmod +x $R/init
-(cd $R && find . | cpio -o -H newc --quiet | gzip -1) > build/initramfs.gz
+(cd $R && find . | cpio -o -H newc --quiet | gzip -1) > "$B/initramfs.gz"
 
 for arch in armv7 aarch64; do
 	timeout 280 qemu-system-aarch64 -M virt -cpu cortex-a57 -smp 2 -m 512 -nographic -no-reboot \
-		-kernel "$(find "$KROOT/boot" -name 'vmlinuz*')" -initrd build/initramfs.gz \
+		-kernel "$(find "$KROOT/boot" -name 'vmlinuz*')" -initrd $B/initramfs.gz \
 		-append "console=ttyAMA0 quiet loglevel=3 rdinit=/init drv=8bitdo-driver-$arch" \
-		> build/e2e-$arch.log 2>&1 < /dev/null &
+		> $B/e2e-$arch.log 2>&1 < /dev/null &
 done
 wait
 rc=0
 for arch in armv7 aarch64; do
-	echo "== $arch: $(grep -a '^E2E' build/e2e-$arch.log || echo 'did not finish')"
-	grep -a '^INSTALL' build/e2e-$arch.log || true
-	grep -a '^FAIL' build/e2e-$arch.log || true
-	grep -aq '^E2E PASSED' build/e2e-$arch.log && grep -aq '^INSTALL PASSED' build/e2e-$arch.log || rc=1
+	echo "== $arch: $(grep -a '^E2E' $B/e2e-$arch.log || echo 'did not finish')"
+	grep -a '^INSTALL' $B/e2e-$arch.log || true
+	grep -a '^FAIL' $B/e2e-$arch.log || true
+	grep -aq '^E2E PASSED' $B/e2e-$arch.log && grep -aq '^INSTALL PASSED' $B/e2e-$arch.log || rc=1
 done
 exit $rc
