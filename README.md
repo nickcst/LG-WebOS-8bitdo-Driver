@@ -3,9 +3,9 @@
 Makes 8BitDo controllers work through their 2.4 GHz USB adapter on a **rooted** LG webOS TV.
 Written for a 55QNED85A6C.
 
-> **Status:** version 1.5.0 and its settings app are confirmed working on a 55QNED85A6C with an 8BitDo adapter
-> that shows up as `2dc8:301c` while idle. The controller test (new in 1.6.0), other adapters and several
-> players at once are only tested with emulated adapters so far.
+> **Status:** version 1.7.0 and its settings app, including rumble, are confirmed working on a 55QNED85A6C with an
+> 8BitDo adapter that shows up as `2dc8:301c` while idle. Other adapters and several players at once are only
+> tested with emulated adapters.
 
 It is one small static program: no Python, libraries or kernel modules needed on the TV. Apps see
 each controller as an Xbox Series X|S controller, or another type you choose. Up to four adapters work at once.
