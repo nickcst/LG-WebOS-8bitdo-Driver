@@ -897,7 +897,7 @@ static void remote_repeat(struct pad *p, int64_t now)
 #define IDLE_MIN_MS 5000
 static char tv_state[32];       /* as the TV calls it, without spaces; "" = unknown */
 static int tv_changing;
-static int64_t power_on_at, power_off_at, power_check_at, power_release;        /* 0 = not due */
+static int64_t power_on_at, power_on_until, power_on_check_at, power_off_at, power_check_at, power_release;        /* 0 = not due */
 
 static int tv_standby(void)
 {
@@ -1647,7 +1647,7 @@ static void attach(const struct usbdev *u, int evfd, const char *evname)
 	p->home_since = 0;
 	power_off_at = 0;
 	if (opt_power_on && idle_before(u->port, 0))
-		power_on_at = now_ms() + 1000;
+		power_on_at = now_ms() + 1000, power_on_until = now_ms() + 15000;
 	logmsg("player %d: %04x:%04x \"%s\" on USB %s, %s", p->player, u->vid, u->pid, u->product,
 	       u->port, evfd >= 0 ? "D-input mode" : "X-input mode");
 }
@@ -1964,12 +1964,22 @@ static void power_timers(int64_t now)
 		power_on_at = 0;
 		logmsg("controller turned on, TV is %s%s", tv_state[0] ? tv_state : "in an unknown state",
 		       tv_changing ? " (changing)" : "");
-		if (tv_changing)
-			;
-		else if (!strcmp(tv_state, "ScreenOff"))
+		if (tv_changing && now < power_on_until) {
+			power_on_at = now + 1000;       /* on its way to standby, or on already? */
+		} else if (!strcmp(tv_state, "ScreenOff")) {
 			luna("com.webos.service.tvpower/power/turnOnScreen", "{}");
-		else if (tv_standby())
+		} else if (tv_standby() || !tv_state[0]) {
+			/* unlike the power key, this can not turn it off */
+			luna("com.webos.service.tvpower/power/powerOn", "{\"reason\":\"remoteKey\"}");
+			power_on_check_at = now + 4000;
+		}
+	}
+	if (power_on_check_at && now >= power_on_check_at) {
+		power_on_check_at = 0;
+		if (tv_standby() && !tv_changing) {
+			logmsg("the TV is still in standby, trying the remote's power key");
 			power_key();
+		}
 	}
 	if (power_off_at && now >= power_off_at) {
 		int i, used = 0;

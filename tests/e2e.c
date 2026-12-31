@@ -530,7 +530,8 @@ static void test_tv(const char *bin)
 	count(rcu, 0, 0);
 	unplug(e);
 	e = plug(3, 0x2dc8, 0x310b, "8BitDo Ultimate 2 Wireless", 0, 0x81, 0x02);
-	CHECK(WAIT(key(rcu, KEY_POWER), 6000), "turning a controller on presses the power key");
+	CHECK(WAIT(luna_calls("power/powerOn") == 1, 6000) && !key(rcu, KEY_POWER), "turning a controller on turns the TV on");
+	CHECK(WAIT(key(rcu, KEY_POWER), 6000), "if that does not help, with the power key");
 	CHECK(WAIT(!key(rcu, KEY_POWER), 1000), "once");
 	tv_power("Active");
 	ms(1500);
@@ -544,7 +545,15 @@ static void test_tv(const char *bin)
 	tv_power("Active Standby");
 	count(rcu, 0, 0);
 	ms(5500);
-	CHECK(!count(rcu, KEY_POWER, 1), "and nothing turns it on again");
+	CHECK(!count(rcu, KEY_POWER, 1) && luna_calls("power/powerOn") == 1, "and nothing turns it on again");
+
+	/* on again, and this time the TV does what it is told */
+	unplug(e);
+	e = plug(3, 0x2dc8, 0x310b, "8BitDo Ultimate 2 Wireless", 0, 0x81, 0x02);
+	CHECK(WAIT(luna_calls("power/powerOn") == 2, 6000), "turned on again with the controller");
+	tv_power("Active");
+	ms(5500);
+	CHECK(!count(rcu, KEY_POWER, 1), "without the power key, which would turn it off");
 	unplug(e);
 	kill(drv, SIGTERM);
 	waitpid(drv, &st, 0);
