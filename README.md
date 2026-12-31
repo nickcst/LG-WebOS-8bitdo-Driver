@@ -3,7 +3,7 @@
 Makes 8BitDo controllers work through their 2.4 GHz USB adapter on a **rooted** LG webOS TV.
 Written for a 55QNED85A6C.
 
-> **Status:** version 1.12.1 and its settings app, including rumble, are confirmed working on a 55QNED85A6C with an
+> **Status:** version 1.12.2 and its settings app, including rumble, are confirmed working on a 55QNED85A6C with an
 > 8BitDo adapter that shows up as `2dc8:301c` while idle. Other adapters and several players at once are only
 > tested with emulated adapters.
 
@@ -46,7 +46,7 @@ An LG firmware update can remove root, and the driver with it.
 
 ## Settings app
 
-**[Download version 1.12.1](https://github.com/nickcst/LG-WebOS-8bitdo-Driver/raw/main/dist/8bitdo-driver-1.12.1.ipk)** (.ipk)
+**[Download version 1.12.2](https://github.com/nickcst/LG-WebOS-8bitdo-Driver/raw/main/dist/8bitdo-driver-1.12.2.ipk)** (.ipk)
 
 ![The settings app](docs/app.png)
 

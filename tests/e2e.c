@@ -562,7 +562,7 @@ static void test_tv(const char *bin)
 	ms(2600);
 	unplug(e);
 	e = plug(3, 0x2dc8, 0x301c, "IDLE", 1, 0x81, 0);
-	CHECK(WAIT(luna_calls("powerOff") == 1, 6000), "holding Home until the controller is off turns the TV off");
+	CHECK(WAIT(luna_calls("powerOff") == 1, 2000), "holding Home until the controller is off turns the TV off");
 	tv_power("Active Standby");
 	count(rcu, 0, 0);
 	ms(5500);

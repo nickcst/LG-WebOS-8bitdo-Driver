@@ -1665,7 +1665,7 @@ static void detach(struct pad *p)
 	int by_hand = p->home_since && end - p->home_since >= OFF_HOLD_MS && now - end <= OFF_LET_GO_MS;
 	logmsg("player %d: adapter disconnected%s", p->player, by_hand ? ", controller turned off by hand" : "");
 	if (by_hand && opt_power_off && !stopping)
-		power_off_at = now + 2000;
+		power_off_at = now + 400;       /* unless it comes right back */
 	p->home_down = 0;
 	p->home_since = 0;
 	if (p->usb >= 0)
@@ -2110,7 +2110,10 @@ static void power_timers(int64_t now)
 	gap = t.tv_sec * 1000LL + t.tv_nsec / 1000000 - now_ms();
 	if (asleep >= 0 && gap - asleep > 2000) {
 		int slept = (gap - asleep) / 1000;
-		logmsg("the TV was suspended for %d s", slept);
+		char irq[16] = "unknown";
+		sysread("/sys/power", "pm_wakeup_irq", irq, sizeof irq);
+		logmsg("the TV was suspended for %d s, the adapter %s wake it, woken by interrupt %s", slept,
+		       n_wakers ? "could" : "could not", irq);
 		luna("com.webos.service.tvpower/power/getPowerOnReason", "{}");
 		resumed_at = now;
 		watch_again = 1;
@@ -2225,6 +2228,8 @@ static int run(void)
 			pfd[1 + 3 * MAX_PADS + i] = (struct pollfd){ .fd = w->fd, .events = POLLIN };
 		}
 		power_timers(now);
+		if (power_off_at)
+			timeout = 50;
 		if (watch_again) {
 			watch_again = 0;
 			watch_renew();
