@@ -325,7 +325,7 @@ static int looks_like(int fd, const char *name, int product, int trigger_max)
 	ioctl(fd, EVIOCGNAME(sizeof n), n);
 	ioctl(fd, EVIOCGID, &id);
 	ioctl(fd, EVIOCGABS(ABS_RZ), &a);
-	return !strcmp(n, name) && id.vendor == 0x045e && id.product == product && a.maximum == trigger_max;
+	return !strcmp(n, name) && id.product == product && a.maximum == trigger_max;
 }
 
 /* Calls recorded by the stand-in luna-send (see run-vm.sh). */
@@ -348,14 +348,48 @@ static int luna_calls(const char *call)
 #define LG_HOME_CALL "-n 1 luna://com.webos.applicationManager/launch {\"id\":\"com.webos.app.home\"}\n"
 #define home_calls() luna_calls(HOME_CALL)
 
-static pid_t start(const char *bin, const char *a1, const char *a2)
+static int file_has(const char *path, const char *text)
+{
+	char b[1024] = "";
+	int fd = open(path, O_RDONLY);
+
+	if (fd < 0)
+		return 0;
+	if (read(fd, b, sizeof b - 1) < 0) { }
+	close(fd);
+	return strstr(b, text) != NULL;
+}
+
+/* Start the driver with a space-separated option string. */
+static pid_t start(const char *bin, const char *cmd, const char *opts)
 {
 	pid_t p = fork();
 	if (!p) {
-		execl(bin, bin, a1, a2, NULL);
+		char buf[256], *av[32] = { (char *)bin, (char *)cmd };
+		int n = 2;
+		snprintf(buf, sizeof buf, "%s", opts ? opts : "");
+		for (char *t = strtok(buf, " "); t && n < 31; t = strtok(NULL, " "))
+			av[n++] = t;
+		execv(bin, av);
 		_exit(127);
 	}
 	return p;
+}
+
+/* Output of one driver command. */
+static const char *output(const char *bin, const char *args)
+{
+	static char b[2048];
+	char cmd[256];
+	FILE *f;
+
+	snprintf(cmd, sizeof cmd, "%s %s", bin, args);
+	memset(b, 0, sizeof b);
+	if ((f = popen(cmd, "r"))) {
+		fread(b, 1, sizeof b - 1, f);
+		pclose(f);
+	}
+	return b;
 }
 
 static int driver_of(const char *want)
@@ -384,7 +418,7 @@ int main(int argc, char **argv)
 	ms(1500);
 	report(a, press, 20);
 	CHECK(!a->awake, "adapter is silent before the driver runs");
-	drv = start(argv[1], "run", "--verbose");
+	drv = start(argv[1], "run", "--verbose --map k13f:lb");
 	CHECK(WAIT(npads() == 1, 5000), "virtual pad appears for 2dc8:3106");
 	CHECK(WAIT(a->awake, 3000), "adapter received the LED wake-up packet");
 	CHECK(a->led == 2 && a->caps >= 2, "LED is player 1, capability requests sent");
@@ -401,6 +435,25 @@ int main(int argc, char **argv)
 	CHECK(ax(fd, ABS_RX) == -32768 && ax(fd, ABS_RY) == 32767, "right stick left/down");
 	CHECK(ax(fd, ABS_Z) == 802 && ax(fd, ABS_RZ) == 28, "triggers");
 	CHECK(!b->awake && !c->awake, "IDLE adapter and other vendors' pads left alone");
+
+	/* --- controller test */
+	report(a, press, 20);
+	CHECK(WAIT(key(fd, BTN_A), 2000), "A pressed for the test");
+	const char *out = output(argv[1], "test 0");
+	CHECK(strstr(out, "{\"rumble\":true,\"buttons\":[100,0,0,0,100,0,78,2,0,100,0,0,100,0,0,0,0],\"axes\":[100,-100,-100,100]}"),
+	      "test shows what is pressed: %s", out);
+	char again[64];
+	int64_t began = clock_ms();
+	snprintf(again, sizeof again, "test %.8s", strstr(out, "key\":\"") ? strstr(out, "key\":\"") + 6 : "");
+	output(argv[1], again);
+	CHECK(clock_ms() - began >= 2500, "test waits while nothing changes");
+	report(a, none, 20);
+	CHECK(WAIT(!key(fd, BTN_A), 2000), "released after the test");
+	a->n_rumble = 0;
+	CHECK(waitpid(start(argv[1], "rumble", "100 0"), &st, 0) > 0 && !WEXITSTATUS(st) &&
+	      WAIT(a->n_rumble >= 2, 1000) && a->rumble[0][0] == 0xff && !a->rumble[0][1] &&
+	      !a->rumble[1][0], "rumble test runs one motor and stops");
+	a->n_rumble = 0;
 
 	/* --- rumble */
 	struct ff_effect fx = { .type = FF_RUMBLE, .id = -1, .replay = { .length = 300 },
@@ -442,7 +495,7 @@ int main(int argc, char **argv)
 	fd2 = open_pad(1);
 	CHECK(ax(fd2, ABS_X) == 0 && ax(fd2, ABS_RY) == 0 && !ax(fd2, ABS_HAT0X), "neutral at rest");
 	/* A, X, L1, start, home; hat right; sticks; R2 full, L2 partly */
-	static const uint8_t hp[] = { 0x01 | 0x08 | 0x40, 0x08 | 0x10, 0x02, 255, 0, 0, 255, 255, 100 };
+	static const uint8_t hp[] = { 0x01 | 0x08, 0x08 | 0x10 | 0x80, 0x02, 255, 0, 0, 255, 255, 100 };
 	static const uint8_t hn[] = { 0, 0, 0x08, 128, 128, 128, 128, 0, 0 };
 	report(d, hp, sizeof hp);
 	CHECK(WAIT(key(fd2, BTN_A), 2000), "A pressed");
@@ -452,6 +505,7 @@ int main(int argc, char **argv)
 	CHECK(ax(fd2, ABS_X) == 32767 && ax(fd2, ABS_Y) == -32768, "left stick");
 	CHECK(ax(fd2, ABS_RX) == -32768 && ax(fd2, ABS_RY) == 32767, "right stick");
 	CHECK(ax(fd2, ABS_RZ) == 1023 && ax(fd2, ABS_Z) == 401, "triggers");
+	CHECK(file_has("/tmp/8bitdo-driver.extra", "k13f"), "extra button reported for learning");
 	report(d, hn, sizeof hn);
 	CHECK(WAIT(!key(fd2, BTN_A), 2000) && !ax(fd2, ABS_X) && !ax(fd2, ABS_RX) && !ax(fd2, ABS_RY), "neutral again");
 	close(fd2);
@@ -484,10 +538,168 @@ int main(int argc, char **argv)
 	waitpid(drv, &st, 0);
 	CHECK(WAIT(driver_of("xpad"), 3000), "adapter is handed back to xpad on exit");
 
-	/* --- Xbox button opens Home */
+	/* --- other identities; button positions in SDL's table count the buttons present */
+	static const uint8_t left[20] = { 0, 20, 0, 0x40, 255, 0, 0, 0x40, 0, 0x40 };   /* X, LT, stick */
+	static const struct { const char *opt, *name; int product, tmax, west, x, y; } ids[] = {
+		{ "--pad dualsense", "Sony Interactive Entertainment DualSense Wireless Controller", 0x0ce6, 255, BTN_WEST, 192, 63 },
+		{ "--pad ds4", "Sony Interactive Entertainment Wireless Controller", 0x09cc, 255, BTN_WEST, 192, 63 },
+		{ "--pad switch --rumble 50", "Nintendo Switch Pro Controller", 0x2009, 0, BTN_WEST, 16384, -16385 },
+		{ "--pad series --swap-ab --deadzone 20", "Microsoft Xbox Series S|X Controller", 0x0b12, 1023, BTN_Y, 0, 0 },
+	};
+	for (int i = 0; i < 4; i++) {
+		a->awake = 0;
+		drv = start(argv[1], "run", ids[i].opt);
+		CHECK(WAIT(npads() == 1 && a->awake, 6000), "starts with %s", ids[i].opt);
+		fd = open_pad(0);
+		CHECK(looks_like(fd, ids[i].name, ids[i].product, ids[i].tmax), "  identity");
+		int rest = ax(fd, ABS_X);
+		CHECK(rest == (ids[i].tmax == 255 ? 128 : 0), "  stick centred before any input (%d)", rest);
+		report(a, left, 20);
+		CHECK(WAIT(key(fd, ids[i].west), 2000), "  left face button");
+		CHECK(key(fd, BTN_TL2) == (i < 3) && ax(fd, ABS_Z) == ids[i].tmax, "  left trigger");
+		if (i < 3)
+			CHECK(strstr(output(argv[1], "test 0"), "\"buttons\":[0,0,100,0,0,0,100,"), "  controller test");
+		if (i < 3)
+			CHECK(ax(fd, ABS_X) == ids[i].x && ax(fd, ABS_Y) == ids[i].y, "  stick (%d, %d)",
+			      ax(fd, ABS_X), ax(fd, ABS_Y));
+		if (i == 2) {
+			a->n_rumble = 0;
+			ioctl(fd, EVIOCSFF, (fx.id = -1, &fx));
+			play.code = fx.id;
+			if (write(fd, &play, sizeof play) < 0) { }
+			CHECK(WAIT(a->n_rumble >= 1, 1000) && a->rumble[0][0] == 0x60 && a->rumble[0][1] == 0x20,
+			      "  rumble at half strength");
+		}
+		if (i == 3) {
+			static const uint8_t inside[20] = { 0, 20, 0, 0x10, 0, 0, 0, 0x10, 0, 0x10 };
+			static const uint8_t full[20] = { 0, 20, 0, 0x20, 0, 0, 0xff, 0x7f };
+			report(a, inside, 20);
+			CHECK(WAIT(key(fd, BTN_B), 2000) && !key(fd, BTN_A) && !ax(fd, ABS_X) && !ax(fd, ABS_Y),
+			      "  A and B swapped, stick inside the dead zone is 0");
+			report(a, full, 20);
+			CHECK(WAIT(key(fd, BTN_A), 2000) && ax(fd, ABS_X) >= 32766, "  full deflection still reached");
+		}
+		report(a, none, 20);
+		close(fd);
+		kill(drv, SIGTERM);
+		waitpid(drv, &st, 0);
+	}
+	CHECK(waitpid(start(argv[1], "check", "--pad nope"), &st, 0) > 0 && WEXITSTATUS(st) == 2 &&
+	      waitpid(start(argv[1], "check", "--deadzone 99"), &st, 0) > 0 && WEXITSTATUS(st) == 2 &&
+	      waitpid(start(argv[1], "check", "--guide app:x;reboot"), &st, 0) > 0 && WEXITSTATUS(st) == 2 &&
+	      waitpid(start(argv[1], "check", "--guide app:com.x.y --deadzone 10"), &st, 0) > 0 && !WEXITSTATUS(st),
+	      "check tells valid options from invalid ones");
+
+	/* --- extra buttons (paddles) in spare bits of the report */
 	a->awake = 0;
-	drv = start(argv[1], "run", "--home-button");
-	CHECK(WAIT(npads() == 1 && a->awake, 6000), "starts with --home-button");
+	drv = start(argv[1], "run", "--map x14.0:a --map x3.3:rt --map x15.7:left");
+	CHECK(WAIT(npads() == 1 && a->awake, 6000), "starts with --map");
+	fd = open_pad(0);
+	static const uint8_t pa[20] = { 0, 20, [14] = 0x01 }, pb[20] = { 0, 20, 0, 0x08, [15] = 0x80 };
+	report(a, pa, 20);
+	CHECK(WAIT(key(fd, BTN_A), 2000) && !ax(fd, ABS_RZ), "paddle acts as A");
+	CHECK(file_has("/tmp/8bitdo-driver.extra", "x14.0 1"), "and is reported for learning");
+	report(a, pb, 20);
+	CHECK(WAIT(!key(fd, BTN_A), 2000) && ax(fd, ABS_RZ) == 1023 && ax(fd, ABS_HAT0X) == -1, "others act as RT and left");
+	report(a, none, 20);
+	CHECK(WAIT(!ax(fd, ABS_RZ), 2000) && !ax(fd, ABS_HAT0X), "released");
+	close(fd);
+	kill(drv, SIGTERM);
+	waitpid(drv, &st, 0);
+	CHECK(waitpid(start(argv[1], "check", "--map x2.0:a"), &st, 0) > 0 && WEXITSTATUS(st) == 2 &&
+	      waitpid(start(argv[1], "check", "--map x14.0:zz"), &st, 0) > 0 && WEXITSTATUS(st) == 2 &&
+	      waitpid(start(argv[1], "check", "--map k2c0:lb"), &st, 0) > 0 && !WEXITSTATUS(st), "check validates --map");
+
+	/* --- remapping standard buttons */
+	a->awake = 0;
+	drv = start(argv[1], "run", "--map a:b --map b:a --map lt:rt --map rb:lt --map up:y --map start:none "
+		    "--map x:guide --map guide:l3 --map rt:lb");
+	CHECK(WAIT(npads() == 1 && a->awake, 6000), "starts with standard buttons remapped");
+	fd = open_pad(0);
+	static const uint8_t r1[20] = { 0, 20, 0x11, 0x12, 100 };       /* up, start, A, RB, LT part way */
+	static const uint8_t r2[20] = { 0, 20, 0x02, 0x64, 0, 10 };     /* down, B, X, guide, RT barely */
+	report(a, r1, 20);
+	CHECK(WAIT(key(fd, BTN_B), 2000) && !key(fd, BTN_A), "A acts as B");
+	CHECK(ax(fd, ABS_RZ) == 401 && ax(fd, ABS_Z) == 1023, "LT acts as RT with its strength, RB as a full LT");
+	CHECK(key(fd, BTN_Y) && !ax(fd, ABS_HAT0Y) && !key(fd, BTN_START) && !key(fd, BTN_TR), "up acts as Y, start does nothing");
+	report(a, r2, 20);
+	CHECK(WAIT(key(fd, BTN_A), 2000) && !key(fd, BTN_B) && !key(fd, BTN_Y), "B acts as A");
+	CHECK(key(fd, BTN_MODE) && key(fd, BTN_THUMBL) && !key(fd, BTN_X), "X acts as guide, guide as left stick click");
+	CHECK(ax(fd, ABS_HAT0Y) == 1 && !key(fd, BTN_TL) && !ax(fd, ABS_RZ), "down unchanged, RT barely pulled is not a press");
+	report(a, none, 20);
+	CHECK(WAIT(!key(fd, BTN_A), 2000) && !key(fd, BTN_MODE) && !ax(fd, ABS_HAT0Y), "released");
+	close(fd);
+	kill(drv, SIGTERM);
+	waitpid(drv, &st, 0);
+	CHECK(waitpid(start(argv[1], "check", "--map a:"), &st, 0) > 0 && WEXITSTATUS(st) == 2 &&
+	      waitpid(start(argv[1], "check", "--map zz:a"), &st, 0) > 0 && WEXITSTATUS(st) == 2, "check rejects unknown buttons");
+
+	/* --- Guide button opens an app, or nothing */
+	static const uint8_t guide_press[20] = { 0, 20, 0, 0x04 };
+	for (int i = 0; i < 2; i++) {
+		a->awake = 0;
+		drv = start(argv[1], "run", i ? "--guide off" : "--guide app:com.example.game");
+		CHECK(WAIT(npads() == 1 && a->awake, 6000), "starts with --guide %s", i ? "off" : "app:");
+		fd = open_pad(0);
+		report(a, guide_press, 20);
+		ms(50);
+		report(a, none, 20);
+		if (!i)
+			CHECK(WAIT(luna_calls("/launch {\"id\":\"com.example.game\"}\n") == 1, 3000), "short press opens the app");
+		ms(500);
+		CHECK(!key(fd, BTN_MODE) && !home_calls() && luna_calls("example") == 1, "and nothing else");
+		report(a, guide_press, 20);
+		CHECK(WAIT(key(fd, BTN_MODE), 2000), "holding still reaches apps");
+		report(a, none, 20);
+		close(fd);
+		kill(drv, SIGTERM);
+		waitpid(drv, &st, 0);
+	}
+
+	/* --- separate actions for short and long presses */
+	a->awake = 0;
+	drv = start(argv[1], "run", "--guide button:y --guide-hold app:com.example.hold");
+	CHECK(WAIT(npads() == 1 && a->awake, 6000), "starts with --guide-hold app:");
+	fd = open_pad(0);
+	report(a, guide_press, 20);
+	ms(50);
+	CHECK(!key(fd, BTN_Y), "short press waits for the release");
+	report(a, none, 20);
+	CHECK(WAIT(key(fd, BTN_Y), 500) && WAIT(!key(fd, BTN_Y), 500), "then taps the button");
+	CHECK(!luna_calls("example.hold"), "without the long press action");
+	report(a, guide_press, 20);
+	CHECK(WAIT(luna_calls("/launch {\"id\":\"com.example.hold\"}\n") == 1, 3000), "long press opens its app while held");
+	ms(600);
+	report(a, none, 20);
+	ms(300);
+	CHECK(luna_calls("example.hold") == 1 && !key(fd, BTN_Y) && !key(fd, BTN_MODE), "once, and without the short press action");
+	close(fd);
+	kill(drv, SIGTERM);
+	waitpid(drv, &st, 0);
+
+	a->awake = 0;
+	drv = start(argv[1], "run", "--guide-hold button:rt");
+	CHECK(WAIT(npads() == 1 && a->awake, 6000), "starts with only --guide-hold");
+	fd = open_pad(0);
+	report(a, guide_press, 20);
+	ms(50);
+	report(a, none, 20);
+	CHECK(WAIT(key(fd, BTN_MODE), 500) && WAIT(!key(fd, BTN_MODE), 500), "short press still reaches the TV");
+	report(a, guide_press, 20);
+	CHECK(WAIT(ax(fd, ABS_RZ) == 1023, 2000) && !key(fd, BTN_MODE), "long press acts as RT");
+	ms(1500);
+	CHECK(ax(fd, ABS_RZ) == 1023, "as long as it is held");
+	report(a, none, 20);
+	CHECK(WAIT(!ax(fd, ABS_RZ), 500) && !key(fd, BTN_MODE), "then released");
+	close(fd);
+	kill(drv, SIGTERM);
+	waitpid(drv, &st, 0);
+	CHECK(waitpid(start(argv[1], "check", "--guide-hold button:zz"), &st, 0) > 0 && WEXITSTATUS(st) == 2, "check validates --guide-hold");
+
+	/* --- Guide button opens Home */
+	a->awake = 0;
+	drv = start(argv[1], "run", "--guide home");
+	CHECK(WAIT(npads() == 1 && a->awake, 6000), "starts with --guide home");
 	fd = open_pad(0);
 	report(a, guide, 20);
 	report(a, guide_a, 20);

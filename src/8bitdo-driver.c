@@ -10,8 +10,7 @@
  *   X-input adapters  claimed through usbfs, woken up, and their reports translated here.
  *   D-input adapters  already decoded by the kernel's HID driver, but with a button and axis
  *                     layout apps do not expect; the event device is grabbed and remapped.
- * Both are republished through uinput as an Xbox Series X|S controller (or, with --x360, an
- * Xbox 360 one), with the same name, IDs and axes as the kernel's xpad driver would use.
+ * Both are republished through uinput as the controller chosen with --pad.
  *
  * Everything runs in one poll() loop; no kernel modules, no libraries.
  */
@@ -57,8 +56,11 @@
 #define WAKE_FAST_MS 2000   /* repeat the wake-up this often at first ... */
 #define WAKE_SLOW_MS 10000  /* ... then this often, until the first report */
 #define WAKE_QUIET_MS 60000 /* and after this much silence once it has worked */
-#define HOME_HOLD_MS 400     /* --home-button: a longer press goes to apps instead ... */
-#define HOME_MIN_MS 1200    /* ... and lasts at least this long; apps want 1 s for a "hold" */
+#define GUIDE_HOLD_MS 400     /* a longer press of the Guide button is a long press */
+#define GUIDE_MIN_MS 1200    /* apps see a long press at least this long; they want 1 s for a "hold" */
+#define GUIDE_TAP_MS 100     /* length of a button press made up for a short press */
+#define TRIGGER_KEY_AT 32   /* of 255: when a trigger counts as a pressed button */
+#define EXTRA_FILE "/tmp/8bitdo-driver.extra"
 #define LOG_MAX (256 * 1024)
 
 /* The kernel's struct input_event always uses two longs for the time. libc headers disagree
@@ -69,17 +71,18 @@ struct event {
 	int32_t value;
 };
 
-/* The controller that apps see. */
-struct identity {
-	const char *name;
-	uint16_t product, version;
-	int trigger_max;
-};
-static const struct identity XBOX_SERIES = { "Microsoft Xbox Series S|X Controller", 0x0b12, 0x0509, 1023 };
-static const struct identity XBOX_360 = { "Microsoft X-Box 360 pad", 0x028e, 0x0114, 255 };
-static const struct identity *identity = &XBOX_SERIES;
+#define BIT(a, n) ((a)[(n) / 8] >> ((n) % 8) & 1)
 
-static int verbose, opt_rumble = 1, opt_dinput = 1, opt_all, opt_home;
+static int verbose, opt_dinput = 1, opt_all, opt_swap;
+/* --guide and --guide-hold: what a short and a long press of the Guide button do */
+struct guide {
+	enum { GUIDE_PASS, GUIDE_HOME, GUIDE_APP, GUIDE_BUTTON, GUIDE_OFF } kind;
+	char app[128];          /* app ID for GUIDE_APP */
+	int button;             /* index in BUTTONS for GUIDE_BUTTON */
+};
+static struct guide opt_guide, opt_guide_hold;
+static int opt_rumble = 100;    /* strength in percent, 0 = not offered to apps */
+static int opt_deadzone;        /* percent of the stick's travel */
 static struct { unsigned vid, pid; } extra_ids[MAX_EXTRA_IDS];
 static int n_extra_ids;
 static volatile sig_atomic_t stopping;
@@ -277,23 +280,83 @@ static int is_idle(const struct usbdev *u)
 
 /* ------------------------------------------------------------------ virtual pads */
 
-/* What the pad publishes, in the order used by struct pad.state. */
-static const uint16_t KEYS[] = {
-	BTN_A, BTN_B, BTN_X, BTN_Y, BTN_TL, BTN_TR, BTN_SELECT, BTN_START,
-	BTN_MODE, BTN_THUMBL, BTN_THUMBR,
-};
-static const struct { uint16_t code; int min, max, fuzz, flat; } AXES[] = {
-	{ ABS_X, -32768, 32767, 16, 128 }, { ABS_Y, -32768, 32767, 16, 128 },
-	{ ABS_RX, -32768, 32767, 16, 128 }, { ABS_RY, -32768, 32767, 16, 128 },
-	{ ABS_Z, 0, 0, 0, 0 }, { ABS_RZ, 0, 0, 0, 0 },        /* maximum: identity->trigger_max */
-	{ ABS_HAT0X, -1, 1, 0, 0 }, { ABS_HAT0Y, -1, 1, 0, 0 },
-};
-#define N_KEYS ((int)(sizeof KEYS / sizeof *KEYS))
-#define N_AXES ((int)(sizeof AXES / sizeof *AXES))
+/* Inputs of one controller. Sticks are -32768..32767 with down/right positive, triggers 0..255. */
 enum { K_A, K_B, K_X, K_Y, K_TL, K_TR, K_SELECT, K_START, K_MODE, K_THUMBL, K_THUMBR,
        A_X, A_Y, A_RX, A_RY, A_Z, A_RZ, A_HX, A_HY, N_STATE };
-_Static_assert(sizeof KEYS / sizeof *KEYS == A_X, "KEYS order");
-_Static_assert(sizeof AXES / sizeof *AXES == N_STATE - A_X, "AXES order");
+#define N_KEYS A_X
+static const uint16_t AXES[N_STATE - A_X] = {
+	ABS_X, ABS_Y, ABS_RX, ABS_RY, ABS_Z, ABS_RZ, ABS_HAT0X, ABS_HAT0Y };
+
+/* The controller that apps see. Each one has the name, IDs, buttons and axis ranges its own
+ * Linux driver (xpad, hid-playstation, hid-nintendo) would give it, because apps look those
+ * up in a table: SDL's lists the buttons by their position among all buttons present. */
+struct identity {
+	const char *id, *name;
+	uint16_t vendor, product, version;
+	uint16_t west, north;           /* codes of the left and top face buttons */
+	int stick_min, stick_max, fuzz, flat;
+	int trigger_max;                /* 0 = no analog triggers */
+	int trigger_keys;               /* triggers are (also) buttons */
+	uint16_t extra_key;             /* present on the real one, never pressed here */
+};
+static const struct identity IDENTITIES[] = {
+	{ "series", "Microsoft Xbox Series S|X Controller", 0x045e, 0x0b12, 0x0509,
+	  BTN_X, BTN_Y, -32768, 32767, 16, 128, 1023, 0, 0 },
+	{ "360", "Microsoft X-Box 360 pad", 0x045e, 0x028e, 0x0114,
+	  BTN_X, BTN_Y, -32768, 32767, 16, 128, 255, 0, 0 },
+	{ "dualsense", "Sony Interactive Entertainment DualSense Wireless Controller", 0x054c, 0x0ce6, 0x8111,
+	  BTN_WEST, BTN_NORTH, 0, 255, 0, 0, 255, 1, 0 },
+	{ "ds4", "Sony Interactive Entertainment Wireless Controller", 0x054c, 0x09cc, 0x8111,
+	  BTN_WEST, BTN_NORTH, 0, 255, 0, 0, 255, 1, 0 },
+	{ "switch", "Nintendo Switch Pro Controller", 0x057e, 0x2009, 0x8111,
+	  BTN_WEST, BTN_NORTH, -32767, 32767, 250, 500, 0, 1, BTN_Z },
+};
+#define N_IDENTITIES ((int)(sizeof IDENTITIES / sizeof *IDENTITIES))
+static const struct identity *identity = IDENTITIES;
+
+static uint16_t key_code(int k)
+{
+	static const uint16_t codes[N_KEYS] = { BTN_A, BTN_B, 0, 0, BTN_TL, BTN_TR, BTN_SELECT,
+						BTN_START, BTN_MODE, BTN_THUMBL, BTN_THUMBR };
+	return k == K_X ? identity->west : k == K_Y ? identity->north : codes[k];
+}
+
+/* Convert a stick or trigger value to the identity's range. */
+static int axis_value(int a, int v)
+{
+	if (a >= A_HX)
+		return v;
+	if (a >= A_Z)
+		return v * identity->trigger_max / 255;
+	if (identity->stick_min == 0)
+		return (v + 32768) >> 8;
+	return v < identity->stick_min ? identity->stick_min : v;
+}
+
+/* --map: what a button does instead of its usual function. */
+static const struct button { const char *name; int to, value; } BUTTONS[] = {
+	{ "a", K_A, 1 }, { "b", K_B, 1 }, { "x", K_X, 1 }, { "y", K_Y, 1 },
+	{ "lb", K_TL, 1 }, { "rb", K_TR, 1 }, { "lt", A_Z, 255 }, { "rt", A_RZ, 255 },
+	{ "back", K_SELECT, 1 }, { "start", K_START, 1 }, { "guide", K_MODE, 1 },
+	{ "l3", K_THUMBL, 1 }, { "r3", K_THUMBR, 1 }, { "up", A_HY, -1 }, { "down", A_HY, 1 },
+	{ "left", A_HX, -1 }, { "right", A_HX, 1 },
+};
+#define N_BUTTONS ((int)(sizeof BUTTONS / sizeof *BUTTONS))
+
+/* Buttons a standard pad does not have (L4, R4, paddles) are named by where they appear,
+ * because that differs between models: "x14.0" is byte 14, bit 0 of an X-input report,
+ * "k2c0" the kernel's key code 0x2c0 in D-input mode. */
+#define MAX_MAPS 32
+struct source {
+	char kind;              /* 'x' or 'k', or 'b' for a standard button */
+	uint16_t pos;           /* byte * 8 + bit, key code, or index in BUTTONS */
+};
+static struct { struct source from; int to; } maps[MAX_MAPS];     /* to: in BUTTONS, or -1 */
+static int n_maps;
+static uint32_t remapped;       /* bit per BUTTONS entry: it is the source of a map */
+#define XINPUT_LEN 20
+/* Bits of the X-input report without a defined meaning. */
+#define SPARE_BIT(pos) ((pos) == 3 * 8 + 3 || ((pos) >= 14 * 8 && (pos) < XINPUT_LEN * 8))
 
 struct effect {
 	int used;
@@ -331,9 +394,15 @@ struct pad {
 	int tries, seen, dead;
 	int64_t last_wake, last_report, in_retry;
 	uint8_t motor[2];       /* last strong/weak sent */
-	int home_held;          /* --home-button: Xbox button is down, since home_since */
-	int64_t home_since;
-	int64_t home_sent;      /* when it was passed on to apps, 0 = it is not */
+	int guide_held;          /* Guide button is down, since guide_since */
+	int guide_long;          /* and that was long enough for the long press action */
+	int64_t guide_since;
+	/* button that apps see because of it: since guide_sent (0 = none), for at least guide_min
+	 * ms, and while the Guide button is down if guide_follow */
+	int guide_button, guide_follow, guide_min;
+	int64_t guide_sent;
+	uint32_t mapped;        /* which entries of maps[] are pressed */
+	uint8_t spare[XINPUT_LEN];      /* last report's spare bits */
 
 	/* D-input */
 	struct input_absinfo abs[ABS_CNT];
@@ -346,21 +415,36 @@ static struct pad pads[MAX_PADS];
 
 static int uinput_try(struct pad *p, int rumble)
 {
-	struct uinput_setup s = { .id = { BUS_USB, 0x045e, identity->product, identity->version } };
+	const struct identity *id = identity;
+	struct uinput_setup s = { .id = { BUS_USB, id->vendor, id->product, id->version } };
 	int fd = open_uinput(O_RDWR | O_NONBLOCK), i, bad;
 
 	if (fd < 0)
 		return -1;
 	bad = ioctl(fd, UI_SET_EVBIT, EV_KEY) | ioctl(fd, UI_SET_EVBIT, EV_ABS);
 	for (i = 0; i < N_KEYS; i++)
-		bad |= ioctl(fd, UI_SET_KEYBIT, KEYS[i]);
-	for (i = 0; i < N_AXES; i++) {
-		struct uinput_abs_setup a = { .code = AXES[i].code, .absinfo = {
-			.minimum = AXES[i].min, .maximum = AXES[i].max,
-			.fuzz = AXES[i].fuzz, .flat = AXES[i].flat } };
-		if (AXES[i].code == ABS_Z || AXES[i].code == ABS_RZ)
-			a.absinfo.maximum = identity->trigger_max;
-		bad |= ioctl(fd, UI_SET_ABSBIT, AXES[i].code);
+		bad |= ioctl(fd, UI_SET_KEYBIT, key_code(i));
+	if (id->trigger_keys)
+		bad |= ioctl(fd, UI_SET_KEYBIT, BTN_TL2) | ioctl(fd, UI_SET_KEYBIT, BTN_TR2);
+	if (id->extra_key)
+		bad |= ioctl(fd, UI_SET_KEYBIT, id->extra_key);
+	for (i = A_X; i < N_STATE; i++) {
+		struct uinput_abs_setup a = { .code = AXES[i - A_X] };
+		if (i >= A_HX) {
+			a.absinfo.minimum = -1;
+			a.absinfo.maximum = 1;
+		} else if (i >= A_Z) {
+			if (!id->trigger_max)
+				continue;
+			a.absinfo.maximum = id->trigger_max;
+		} else {
+			a.absinfo.minimum = id->stick_min;
+			a.absinfo.maximum = id->stick_max;
+			a.absinfo.fuzz = id->fuzz;
+			a.absinfo.flat = id->flat;
+			a.absinfo.value = axis_value(i, 0);
+		}
+		bad |= ioctl(fd, UI_SET_ABSBIT, a.code);
 		bad |= ioctl(fd, UI_ABS_SETUP, &a);
 	}
 	if (rumble) {
@@ -411,14 +495,25 @@ static void pad_destroy(struct pad *p)
 	logmsg("player %d: virtual pad removed", p->player);
 }
 
-/* Open the TV's Home screen with the request webOS 25 sends for the remote's Home button. It
- * opens the default Home app, so a launcher picked in Home Chooser is respected. Older
- * releases have no default to look up and refuse; LG's own Home is opened there. */
-static void go_home(void)
+static int find_button(const char *name, size_t len)
+{
+	int i;
+
+	for (i = 0; i < N_BUTTONS; i++)
+		if (strlen(BUTTONS[i].name) == len && !strncmp(BUTTONS[i].name, name, len))
+			return i;
+	return -1;
+}
+
+/* Open an app, or Home if app is "". The TV's answer goes to the log. */
+static void open_app(const char *app)
 {
 	static const char script[] =
 		"PATH=$PATH:/usr/bin:/usr/sbin:/bin\n"
 		"sam=luna://com.webos.applicationManager\n"
+		"if [ -n \"$1\" ]; then\n"
+		"  echo \"App: $(luna-send -n 1 $sam/launch \"{\\\"id\\\":\\\"$1\\\"}\" 2>&1)\"; exit\n"
+		"fi\n"
 		"r=$(luna-send -n 1 $sam/launchDefaultApp '{\"category\":\"home\",\"params\":"
 		"{\"activateType\":\"home\",\"launchType\":\"homeKey\"}}' 2>&1)\n"
 		"echo \"Home: $r\"\n"
@@ -430,53 +525,186 @@ static void go_home(void)
 		return;
 	signal(SIGCHLD, SIG_DFL);
 	dup2(2, 1);
-	execl("/bin/sh", "sh", "-c", script, (char *)NULL);
+	execl("/bin/sh", "sh", "-c", script, "guide", app, (char *)NULL);
 	logmsg("cannot run sh: %s", strerror(errno));
 	_exit(127);
 }
 
-/* --home-button: decide what a press of the Xbox button means. webOS answers it by opening the
- * Xbox app, so a short press is hidden and opens Home when released. A hold is passed on,
- * because streaming apps open their menu with it. */
-static void home_button(struct pad *p, int down)
+/* Remember the extra button pressed last, for the settings app's "press the button" step. */
+static void note_extra(char kind, int pos)
+{
+	static unsigned count;
+	static int64_t last;
+	int64_t now = now_ms();
+	char name[16];
+	FILE *f;
+
+	if (last && now - last < 200)   /* bits that flicker are not buttons */
+		return;
+	last = now;
+	if (kind == 'x')
+		snprintf(name, sizeof name, "x%d.%d", pos / 8, pos % 8);
+	else
+		snprintf(name, sizeof name, "k%x", pos);
+	if ((f = fopen(EXTRA_FILE ".new", "w"))) {
+		fprintf(f, "%s %u\n", name, ++count);
+		fclose(f);
+		rename(EXTRA_FILE ".new", EXTRA_FILE);
+	}
+	if (count <= 20)
+		logmsg("extra button %s pressed", name);
+}
+
+/* How far a standard button is pressed: 0 to 255 for triggers, else 0 or 1. */
+static int button_state(const struct pad *p, int b)
+{
+	int v = p->state[BUTTONS[b].to];
+
+	return BUTTONS[b].to == A_HX || BUTTONS[b].to == A_HY ? v == BUTTONS[b].value : v;
+}
+
+/* Press button b in out[], with a trigger's own strength if it has one. */
+static void press(int *out, int b, int strength)
+{
+	const struct button *t = &BUTTONS[b];
+	int v = t->value;
+
+	if (t->to == A_Z || t->to == A_RZ) {
+		v = strength;
+		if (v < out[t->to])
+			v = out[t->to];
+	}
+	out[t->to] = v;
+}
+
+/* Apply the button assignments: what was pressed on the controller to what apps get. */
+static void assign_buttons(const struct pad *p, int *out)
+{
+	int i, v;
+
+	memset(out, 0, N_STATE * sizeof *out);
+	for (i = A_X; i < A_Z; i++)
+		out[i] = p->state[i];
+	for (i = 0; i < N_BUTTONS; i++) {
+		if (remapped >> i & 1 || !(v = button_state(p, i)))
+			continue;
+		press(out, opt_swap && i < 4 ? i ^ 1 : i, v);
+	}
+	for (i = 0; i < n_maps; i++) {
+		int analog = 0;
+		if (maps[i].from.kind == 'b') {
+			v = button_state(p, maps[i].from.pos);
+			analog = BUTTONS[maps[i].from.pos].value == 255;
+			/* a trigger acts as a button only once it is clearly pulled */
+			if (analog && maps[i].to >= 0 && BUTTONS[maps[i].to].value != 255 && v < TRIGGER_KEY_AT)
+				v = 0;
+		} else {
+			v = p->mapped >> i & 1;
+		}
+		if (v && maps[i].to >= 0)
+			press(out, maps[i].to, analog ? v : 255);
+	}
+}
+
+static void guide_action(struct pad *p, const struct guide *g, int hold)
+{
+	const char *press = hold ? "long" : "short";
+
+	switch (g->kind) {
+	case GUIDE_HOME:
+	case GUIDE_APP:
+		logmsg("player %d: %s press of Guide, opening %s", p->player, press,
+		       g->kind == GUIDE_APP ? g->app : "Home");
+		open_app(g->kind == GUIDE_APP ? g->app : "");
+		break;
+	case GUIDE_PASS:
+	case GUIDE_BUTTON:
+		p->guide_button = g->kind == GUIDE_PASS ? find_button("guide", 5) : g->button;
+		p->guide_sent = now_ms();
+		p->guide_follow = hold;
+		p->guide_min = hold && g->kind == GUIDE_PASS ? GUIDE_MIN_MS : GUIDE_TAP_MS;
+		break;
+	case GUIDE_OFF:
+		break;
+	}
+}
+
+/* Tell short and long presses of the Guide (Xbox) button apart. webOS answers the button by opening
+ * the Xbox app, so apps and TV see nothing of it until it is clear which one it is. */
+static void guide_update(struct pad *p, int *out)
 {
 	int64_t now = now_ms();
+	int down = out[K_MODE];
 
-	if (down && !p->home_held)
-		p->home_since = now;
-	if (!down && p->home_held && !p->home_sent) {
-		logmsg("player %d: Xbox button, opening Home", p->player);
-		go_home();
+	out[K_MODE] = 0;
+	if (down && !p->guide_held) {
+		p->guide_since = now;
+		p->guide_long = p->guide_follow = 0;
 	}
-	p->home_held = down;
-	if (down && !p->home_sent && now - p->home_since >= HOME_HOLD_MS)
-		p->home_sent = now;
-	if (!down && p->home_sent && now - p->home_sent >= HOME_MIN_MS)
-		p->home_sent = 0;
-	p->state[K_MODE] = p->home_sent != 0;
+	if (down && !p->guide_long && now - p->guide_since >= GUIDE_HOLD_MS) {
+		p->guide_long = 1;
+		guide_action(p, &opt_guide_hold, 1);
+	}
+	if (!down && p->guide_held && !p->guide_long)
+		guide_action(p, &opt_guide, 0);
+	p->guide_held = down;
+	if (p->guide_sent && !(down && p->guide_follow) && now - p->guide_sent >= p->guide_min)
+		p->guide_sent = 0;
+	if (p->guide_sent)
+		press(out, p->guide_button, 255);
+}
+
+/* Ignore a stick near its centre, and stretch the rest so that the full range remains. */
+static void dead_zone(int *x, int *y)
+{
+	double len = __builtin_sqrt((double)*x * *x + (double)*y * *y);
+	double dead = 32768.0 * opt_deadzone / 100, f;
+
+	if (len <= dead) {
+		*x = *y = 0;
+		return;
+	}
+	f = (len - dead) / (32768.0 - dead) * 32768.0 / len;
+#define CLAMP16(v) ((v) > 32767 ? 32767 : (v) < -32768 ? -32768 : (int)(v))
+	*x = CLAMP16(*x * f);
+	*y = CLAMP16(*y * f);
+#undef CLAMP16
 }
 
 /* Publish whatever changed since the last call. */
 static void pad_flush(struct pad *p)
 {
-	struct event ev[N_STATE + 1];
-	int i, n = 0;
+	struct event ev[N_STATE + 3];   /* trigger buttons and EV_SYN come on top */
+	int out[N_STATE], i, n = 0;
 
-	if (opt_home)
-		home_button(p, p->state[K_MODE]);
+	assign_buttons(p, out);
+	if (opt_guide.kind != GUIDE_PASS || opt_guide_hold.kind != GUIDE_PASS)
+		guide_update(p, out);
+	if (opt_deadzone) {
+		dead_zone(&out[A_X], &out[A_Y]);
+		dead_zone(&out[A_RX], &out[A_RY]);
+	}
 	memset(ev, 0, sizeof ev);
 	for (i = 0; i < N_STATE; i++) {
-		if (p->state[i] == p->sent[i])
+		int trigger = i == A_Z || i == A_RZ;
+		if (out[i] == p->sent[i])
+			continue;
+		if (trigger && identity->trigger_keys) {
+			ev[n].type = EV_KEY;
+			ev[n].code = i == A_Z ? BTN_TL2 : BTN_TR2;
+			ev[n++].value = out[i] >= TRIGGER_KEY_AT;
+		}
+		if (trigger && !identity->trigger_max)
 			continue;
 		ev[n].type = i < A_X ? EV_KEY : EV_ABS;
-		ev[n].code = i < A_X ? KEYS[i] : AXES[i - A_X].code;
-		ev[n++].value = p->state[i];
+		ev[n].code = i < A_X ? key_code(i) : AXES[i - A_X];
+		ev[n++].value = i < A_X ? out[i] : axis_value(i, out[i]);
 	}
 	if (!n)
 		return;
 	n++;                            /* the zeroed event is EV_SYN/SYN_REPORT */
 	if (write(p->ufd, ev, n * sizeof *ev) == (ssize_t)(n * sizeof *ev))
-		memcpy(p->sent, p->state, sizeof p->sent);
+		memcpy(p->sent, out, sizeof out);
 	else
 		logmsg("player %d: uinput write: %s", p->player, strerror(errno));
 }
@@ -562,14 +790,32 @@ static void xinput_report(struct pad *p, const uint8_t *d, int n)
 		s[map[i].key] = d[map[i].byte] >> map[i].bit & 1;
 	s[A_HX] = (d[2] >> 3 & 1) - (d[2] >> 2 & 1);
 	s[A_HY] = (d[2] >> 1 & 1) - (d[2] & 1);
-	s[A_Z] = d[4] * identity->trigger_max / 255;
-	s[A_RZ] = d[5] * identity->trigger_max / 255;
+	s[A_Z] = d[4];
+	s[A_RZ] = d[5];
 #define LE16(o) ((int16_t)(d[o] | d[(o) + 1] << 8))
 	s[A_X] = LE16(6);
 	s[A_Y] = ~LE16(8);              /* Xbox: up is positive; Linux: down is */
 	s[A_RX] = LE16(10);
 	s[A_RY] = ~LE16(12);
 #undef LE16
+	if (n >= XINPUT_LEN) {
+		int pos, changed = 0, pressed = -1;
+
+		for (pos = 0; pos < XINPUT_LEN * 8; pos++) {
+			if (!SPARE_BIT(pos) || BIT(d, pos) == BIT(p->spare, pos))
+				continue;
+			changed++;
+			if (BIT(d, pos))
+				pressed = pos;
+		}
+		if (changed == 1 && pressed >= 0)
+			note_extra('x', pressed);
+		memcpy(p->spare, d, XINPUT_LEN);
+		p->mapped = 0;
+		for (i = 0; i < n_maps; i++)
+			if (maps[i].from.kind == 'x' && BIT(d, maps[i].from.pos))
+				p->mapped |= 1u << i;
+	}
 	pad_flush(p);
 }
 
@@ -627,6 +873,8 @@ static void xinput_motors(struct pad *p, int64_t now)
 		if (f->weak > want[1])
 			want[1] = f->weak;
 	}
+	want[0] = want[0] * opt_rumble / 100;
+	want[1] = want[1] * opt_rumble / 100;
 	if (p->out.busy || p->step >= 0 || p->dead || !memcmp(want, p->motor, 2))
 		return;
 	uint8_t pkt[8] = { 0, 8, 0, want[0], want[1], 0, 0, 0 };
@@ -723,8 +971,6 @@ static void xinput_detach(struct pad *p)
 
 /* ------------------------------------------------------------------ D-input */
 
-#define BIT(a, n) ((a)[(n) / 8] >> ((n) % 8) & 1)
-
 static int scale(const struct pad *p, int code, int lo, int hi)
 {
 	const struct input_absinfo *a = &p->abs[code];
@@ -753,17 +999,23 @@ static void dinput_publish(struct pad *p)
 {
 	int rxy = p->has_abs[ABS_RX] && p->has_abs[ABS_RY], i;
 	int lt = rxy ? ABS_Z : ABS_BRAKE, rt = rxy ? ABS_RZ : ABS_GAS;
-	int *s = p->state, max = identity->trigger_max;
+	int *s = p->state;
+	static const uint16_t src[N_KEYS] = { BTN_A, BTN_B, BTN_X, BTN_Y, BTN_TL, BTN_TR, BTN_SELECT,
+					      BTN_START, BTN_MODE, BTN_THUMBL, BTN_THUMBR };
 
 	for (i = 0; i < N_KEYS; i++)
-		s[i] = BIT(p->held, KEYS[i]);
+		s[i] = BIT(p->held, src[i]);
 	s[K_MODE] |= BIT(p->held, BTN_C);
+	p->mapped = 0;
+	for (i = 0; i < n_maps; i++)
+		if (maps[i].from.kind == 'k' && BIT(p->held, maps[i].from.pos))
+			p->mapped |= 1u << i;
 	s[A_X] = stick(p, ABS_X);
 	s[A_Y] = stick(p, ABS_Y);
 	s[A_RX] = stick(p, rxy ? ABS_RX : ABS_Z);
 	s[A_RY] = stick(p, rxy ? ABS_RY : ABS_RZ);
-	s[A_Z] = p->has_abs[lt] ? scale(p, lt, 0, max) : BIT(p->held, BTN_TL2) * max;
-	s[A_RZ] = p->has_abs[rt] ? scale(p, rt, 0, max) : BIT(p->held, BTN_TR2) * max;
+	s[A_Z] = p->has_abs[lt] ? scale(p, lt, 0, 255) : BIT(p->held, BTN_TL2) * 255;
+	s[A_RZ] = p->has_abs[rt] ? scale(p, rt, 0, 255) : BIT(p->held, BTN_TR2) * 255;
 	s[A_HX] = p->has_abs[ABS_HAT0X] ? p->abs[ABS_HAT0X].value
 		: BIT(p->held, BTN_DPAD_RIGHT) - BIT(p->held, BTN_DPAD_LEFT);
 	s[A_HY] = p->has_abs[ABS_HAT0Y] ? p->abs[ABS_HAT0Y].value
@@ -782,6 +1034,13 @@ static void dinput_sync(struct pad *p)
 		if (p->has_abs[i])
 			ioctl(p->evdev, EVIOCGABS(i), &p->abs[i]);
 	dinput_publish(p);
+}
+
+/* Not one of the buttons dinput_publish() uses. BTN_Z, which 8BitDo leaves out, counts. */
+static int is_extra_key(int code)
+{
+	return code == BTN_Z || code < BTN_A || (code > BTN_THUMBR &&
+		(code < BTN_DPAD_UP || code > BTN_DPAD_RIGHT));
 }
 
 static void dinput_read(struct pad *p)
@@ -806,6 +1065,8 @@ static void dinput_read(struct pad *p)
 				p->dropped = 0;
 			} else if (e->type == EV_KEY && e->code < KEY_CNT) {
 				uint8_t m = 1 << (e->code % 8);
+				if (e->value == 1 && is_extra_key(e->code))
+					note_extra('k', e->code);
 				if (e->value)
 					p->held[e->code / 8] |= m;
 				else
@@ -954,7 +1215,9 @@ static void detach(struct pad *p)
 		close(p->evdev);
 	p->evdev = -1;
 	memset(p->state, 0, sizeof p->state);
-	p->home_held = p->home_sent = 0;        /* not a press: do not open Home */
+	p->mapped = 0;
+	memset(p->spare, 0, sizeof p->spare);
+	p->guide_held = p->guide_sent = 0;      /* not a press: no action */
 	pad_flush(p);                   /* release everything */
 	p->expires = now_ms() + GRACE_MS;
 }
@@ -1117,7 +1380,7 @@ static int run(void)
 	signal(SIGINT, on_signal);
 	signal(SIGHUP, SIG_IGN);
 	signal(SIGPIPE, SIG_IGN);
-	signal(SIGCHLD, SIG_IGN);       /* reap go_home() children automatically */
+	signal(SIGCHLD, SIG_IGN);       /* reap open_app() children automatically */
 	uev = open_uevents();
 	logmsg("8bitdo-driver %s started", VERSION);
 
@@ -1140,8 +1403,7 @@ static int run(void)
 				detach(p), p->dead = 0;
 			if (p->ufd >= 0 && p->expires && now >= p->expires)
 				pad_destroy(p);
-			if (p->home_held || p->home_sent) {
-				p->state[K_MODE] = p->home_held;
+			if (p->guide_held || p->guide_sent) {
 				pad_flush(p);
 				timeout = timeout < 20 ? timeout : 20;
 			}
@@ -1293,39 +1555,337 @@ static int probe(void)
 	return !usable;
 }
 
+/* A JSON string; USB product names can contain anything. */
+static void json_str(const char *s)
+{
+	putchar('"');
+	for (; *s; s++)
+		if ((unsigned char)*s >= 0x20 && (unsigned char)*s < 0x7f && *s != '"' && *s != '\\')
+			putchar(*s);
+	putchar('"');
+}
+
+/* What the settings app shows, as one line of JSON. */
+static int status(void)
+{
+	struct dirent **ents;
+	struct usbdev u;
+	char path[PATH_MAX];
+	int fd, n, i, count = 0;
+
+	fd = open("/tmp/8bitdo-driver.lock", O_RDWR | O_CLOEXEC);
+	printf("{\"version\":\"%s\",\"running\":%s,\"adapters\":[", VERSION,
+	       fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) ? "true" : "false");
+	if (fd >= 0)
+		close(fd);
+	n = scandir("/sys/bus/usb/devices", &ents, is_usb_dir, versionsort);
+	for (i = 0; i < n; free(ents[i++])) {
+		snprintf(path, sizeof path, "/sys/bus/usb/devices/%s", ents[i]->d_name);
+		if (read_usbdev(path, &u) || !is_ours(&u))
+			continue;
+		printf("%s{\"port\":", count++ ? "," : "");
+		json_str(u.port);
+		printf(",\"id\":\"%04x:%04x\",\"product\":", u.vid, u.pid);
+		json_str(u.product);
+		printf(",\"state\":\"%s\"}", is_idle(&u) ? "idle" : u.ifnum >= 0 ? "xinput" :
+		       u.hid ? "dinput" : "unsupported");
+	}
+	if (n >= 0)
+		free(ents);
+	/* the extra button pressed last, and a count that tells a new press from an old one */
+	char extra[16] = "";
+	unsigned presses = 0;
+	FILE *f = fopen(EXTRA_FILE, "r");
+	if (f) {
+		if (fscanf(f, "%15s %u", extra, &presses) != 2)
+			extra[0] = 0;
+		fclose(f);
+	}
+	printf("],\"extra\":");
+	json_str(extra);
+	printf(",\"extraCount\":%u}\n", presses);
+	return 0;
+}
+
+/* ------------------------------------------------------------------ controller test */
+
+/* Open the virtual pads of the running driver. */
+static int open_pads(int *fds, int max)
+{
+	struct dirent **ents;
+	char path[PATH_MAX], phys[64];
+	int n = scandir("/sys/class/input", &ents, is_event, versionsort), i, fd, count = 0;
+
+	for (i = 0; i < n; free(ents[i++])) {
+		if (count == max)
+			continue;
+		snprintf(path, sizeof path, "/sys/class/input/%s", ents[i]->d_name);
+		dev_t dev = sysdev(path);
+		snprintf(path, sizeof path, "/dev/input/%s", ents[i]->d_name);
+		fd = open_node(path, dev, ents[i]->d_name, O_RDWR | O_NONBLOCK);
+		if (fd < 0)
+			continue;
+		memset(phys, 0, sizeof phys);
+		if (ioctl(fd, EVIOCGPHYS(sizeof phys - 1), phys) < 0 || strcmp(phys, "8bitdo-driver/input0"))
+			close(fd);
+		else
+			fds[count++] = fd;
+	}
+	if (n >= 0)
+		free(ents);
+	return count;
+}
+
+static int has_rumble(int fd)
+{
+	uint8_t ff[FF_CNT / 8 + 1] = { 0 };
+
+	return ioctl(fd, EVIOCGBIT(EV_FF, sizeof ff), ff) >= 0 && BIT(ff, FF_RUMBLE);
+}
+
+/* An axis in percent: -100..100 for sticks and D-pad, 0..100 for triggers. */
+static int percent(int fd, int a)
+{
+	struct input_absinfo i;
+	double mid, half;
+
+	if (ioctl(fd, EVIOCGABS(AXES[a - A_X]), &i) || i.maximum <= i.minimum)
+		return 0;
+	if (a == A_Z || a == A_RZ)
+		return i.value * 100 / i.maximum;
+	mid = (i.maximum + (double)i.minimum + 1) / 2;       /* 0..255 rests at 128 */
+	half = i.value > mid ? i.maximum - mid : mid - i.minimum;
+	return a >= A_HX ? i.value * 100 : (int)((i.value - mid) * 100 / half);
+}
+
+/* What apps get from one pad, with buttons in the order of the web's Gamepad API. */
+static int describe_pad(int fd, char *b, size_t len)
+{
+	static const int order[] = { K_A, K_B, K_X, K_Y, K_TL, K_TR, A_Z, A_RZ, K_SELECT, K_START,
+				     K_THUMBL, K_THUMBR, -1, -2, -3, -4, K_MODE };
+	uint8_t keys[KEY_CNT / 8 + 1] = { 0 };
+	struct input_id id = { 0 };
+	int i, v, n;
+
+	ioctl(fd, EVIOCGID, &id);
+	for (i = 0; i < N_IDENTITIES; i++)
+		if (IDENTITIES[i].product == id.product)
+			identity = &IDENTITIES[i];
+	ioctl(fd, EVIOCGKEY(sizeof keys), keys);
+	n = snprintf(b, len, "{\"rumble\":%s,\"buttons\":[", has_rumble(fd) ? "true" : "false");
+	for (i = 0; i < (int)(sizeof order / sizeof *order); i++) {
+		int k = order[i];
+		if (k < 0)
+			v = percent(fd, k >= -2 ? A_HY : A_HX) == (k % 2 ? -100 : 100) ? 100 : 0;
+		else if (k < A_X)
+			v = BIT(keys, key_code(k)) * 100;
+		else if (identity->trigger_max)
+			v = percent(fd, k);
+		else
+			v = BIT(keys, k == A_Z ? BTN_TL2 : BTN_TR2) * 100;
+		n += snprintf(b + n, len - n, "%s%d", i ? "," : "", v);
+	}
+	return n + snprintf(b + n, len - n, "],\"axes\":[%d,%d,%d,%d]}", percent(fd, A_X), percent(fd, A_Y),
+			    percent(fd, A_RX), percent(fd, A_RY));
+}
+
+/* Print the state of the pads as JSON as soon as it is not the one with this key, or after a few
+ * seconds. Called over and over, that shows input live. */
+static int test_input(const char *key)
+{
+	int fds[MAX_PADS], count = open_pads(fds, MAX_PADS), i, n;
+	int64_t end = now_ms() + 3000;
+	char b[4096], now[16];
+
+	for (;;) {
+		uint32_t hash = 2166136261u;
+
+		for (i = n = 0; i < count; i++) {
+			if (i)
+				b[n++] = ',';
+			n += describe_pad(fds[i], b + n, sizeof b - n);
+		}
+		b[n] = 0;
+		for (i = 0; i < n; i++)
+			hash = (hash ^ (uint8_t)b[i]) * 16777619u;
+		snprintf(now, sizeof now, "%08x", hash);
+		if (strcmp(now, key) || now_ms() >= end)
+			break;
+		usleep(10000);
+	}
+	printf("{\"key\":\"%s\",\"pads\":[%s]}\n", now, b);
+	return 0;
+}
+
+/* Let every pad rumble, the way an app does. */
+static int test_rumble(int strong, int weak)
+{
+	struct ff_effect fx = { .type = FF_RUMBLE, .replay = { .length = 600 },
+		.u.rumble = { .strong_magnitude = strong * 65535 / 100, .weak_magnitude = weak * 65535 / 100 } };
+	int fds[MAX_PADS], count = open_pads(fds, MAX_PADS), i, played = 0;
+
+	for (i = 0; i < count; i++) {
+		struct input_event play = { .type = EV_FF, .value = 1 };
+
+		fx.id = -1;
+		if (!has_rumble(fds[i]) || ioctl(fds[i], EVIOCSFF, &fx))
+			continue;
+		play.code = fx.id;
+		played += write(fds[i], &play, sizeof play) == sizeof play;
+	}
+	if (!played) {
+		fputs(count ? "rumble is not available\n" : "no controller connected\n", stderr);
+		return 1;
+	}
+	usleep(650000);                 /* closing the pads would stop it */
+	return 0;
+}
+
 static void usage(void)
 {
-	fputs("usage: 8bitdo-driver [run|probe] [options]\n"
+	fputs("usage: 8bitdo-driver [run|probe|status|check|test|rumble] [options]\n"
 	      "  run               run the driver in the foreground (default)\n"
 	      "  probe             show what the TV sees, change nothing\n"
+	      "  status            the same in brief, as JSON\n"
+	      "  check             only check that the options are valid\n"
+	      "  test KEY          print what apps get from the controllers, as JSON, once it is not the\n"
+	      "                    state with this key any more\n"
+	      "  rumble STRONG WEAK   let the controllers rumble (0-100 for each motor)\n"
+	      "  --pad TYPE        controller to appear as: series (default), 360, dualsense, ds4, switch\n"
+	      "  --swap-ab         swap A with B and X with Y, except buttons set with --map\n"
+	      "  --deadzone N      ignore the inner N percent of the sticks (0-50)\n"
+	      "  --rumble N        rumble strength in percent (0-100, 0 = off)\n"
 	      "  -v, --verbose     log every input report\n"
 	      "  --id VID:PID      also handle this USB device (hex; repeatable)\n"
 	      "  --all             handle Xbox 360-type pads of every vendor\n"
-	      "  --x360            appear as an Xbox 360 pad instead of an Xbox Series one\n"
-	      "  --home-button     short press of the Xbox button opens the TV's Home screen\n"
-	      "  --no-rumble       do not offer rumble to apps\n"
+	      "  --x360            same as --pad 360\n"
+	      "  --guide ACTION    what a short press of the Guide (Xbox) button does. pass (default):\n"
+	      "                    nothing special, home: open the TV's Home screen, app:ID: open that\n"
+	      "                    app, button:NAME: act as that button (see --map), off: nothing\n"
+	      "  --guide-hold ACTION  the same for a long press; pass sends it to the app in use\n"
+	      "  --map FROM:TO     make button FROM act as TO; repeatable. Buttons: a b x y lb rb lt rt back\n"
+	      "                    start guide l3 r3 up down left right. TO can also be none. For an extra\n"
+	      "                    button (L4, R4, paddle), FROM is the name the log shows when it is\n"
+	      "                    pressed, e.g. x14.0 or k2c0\n"
+	      "  --home-button     same as --guide home\n"
+	      "  --no-rumble       same as --rumble 0\n"
 	      "  --no-dinput       leave adapters in D-input mode alone\n"
 	      "  --version\n", stderr);
 }
 
+/* Parse a whole number in min..max. */
+static int number(const char *s, int min, int max, int *out)
+{
+	char *end;
+	long v = strtol(s, &end, 10);
+
+	if (end == s || *end || v < min || v > max)
+		return 0;
+	*out = v;
+	return 1;
+}
+
+static int set_identity(const char *id)
+{
+	int i;
+
+	for (i = 0; i < N_IDENTITIES; i++)
+		if (!strcmp(IDENTITIES[i].id, id)) {
+			identity = &IDENTITIES[i];
+			return 1;
+		}
+	return 0;
+}
+
+static int add_map(const char *s)
+{
+	const char *to = strchr(s, ':');
+	unsigned byte, bit, code;
+	int b, len = 0;
+	struct source from;
+
+	if (n_maps == MAX_MAPS || !to)
+		return 0;
+	if ((b = find_button(s, to - s)) >= 0)
+		from = (struct source){ 'b', b };
+	else if (sscanf(s, "x%2u.%1u%n", &byte, &bit, &len) == 2 && s + len == to && bit < 8 &&
+		 SPARE_BIT(byte * 8 + bit))
+		from = (struct source){ 'x', byte * 8 + bit };
+	else if (sscanf(s, "k%3x%n", &code, &len) == 1 && s + len == to && code < KEY_CNT)
+		from = (struct source){ 'k', code };
+	else
+		return 0;
+	to++;
+	maps[n_maps].to = find_button(to, strlen(to));
+	if (maps[n_maps].to < 0 && strcmp(to, "none"))
+		return 0;
+	maps[n_maps++].from = from;
+	if (from.kind == 'b')
+		remapped |= 1u << from.pos;
+	return 1;
+}
+
+static int set_guide(struct guide *g, const char *s)
+{
+	if (!strcmp(s, "pass"))
+		g->kind = GUIDE_PASS;
+	else if (!strcmp(s, "home"))
+		g->kind = GUIDE_HOME;
+	else if (!strcmp(s, "off"))
+		g->kind = GUIDE_OFF;
+	else if (!strncmp(s, "button:", 7) && (g->button = find_button(s + 7, strlen(s + 7))) >= 0)
+		g->kind = GUIDE_BUTTON;
+	else if (!strncmp(s, "app:", 4) && s[4] && strlen(s + 4) < sizeof g->app &&
+		 strspn(s + 4, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_") == strlen(s + 4)) {
+		g->kind = GUIDE_APP;
+		strcpy(g->app, s + 4);
+	} else
+		return 0;
+	return 1;
+}
+
 int main(int argc, char **argv)
 {
-	int i, do_probe = 0;
+	enum { RUN, PROBE, STATUS, CHECK } cmd = RUN;
+	int i, strong, weak;
 
+	if (argc == 3 && !strcmp(argv[1], "test"))
+		return test_input(argv[2]);
+	if (argc == 4 && !strcmp(argv[1], "rumble") && number(argv[2], 0, 100, &strong) &&
+	    number(argv[3], 0, 100, &weak))
+		return test_rumble(strong, weak);
 	for (i = 1; i < argc; i++) {
 		const char *a = argv[i];
 		if (!strcmp(a, "run")) {
-			do_probe = 0;
+			cmd = RUN;
 		} else if (!strcmp(a, "probe")) {
-			do_probe = 1;
+			cmd = PROBE;
+		} else if (!strcmp(a, "status")) {
+			cmd = STATUS;
+		} else if (!strcmp(a, "check")) {
+			cmd = CHECK;
+		} else if (!strcmp(a, "--pad") && i + 1 < argc && set_identity(argv[i + 1])) {
+			i++;
+		} else if (!strcmp(a, "--deadzone") && i + 1 < argc && number(argv[i + 1], 0, 50, &opt_deadzone)) {
+			i++;
+		} else if (!strcmp(a, "--rumble") && i + 1 < argc && number(argv[i + 1], 0, 100, &opt_rumble)) {
+			i++;
+		} else if (!strcmp(a, "--swap-ab")) {
+			opt_swap = 1;
 		} else if (!strcmp(a, "-v") || !strcmp(a, "--verbose")) {
 			verbose = 1;
 		} else if (!strcmp(a, "--all")) {
 			opt_all = 1;
 		} else if (!strcmp(a, "--home-button")) {
-			opt_home = 1;
+			opt_guide.kind = GUIDE_HOME;
+		} else if (!strcmp(a, "--map") && i + 1 < argc && add_map(argv[i + 1])) {
+			i++;
+		} else if (!strcmp(a, "--guide") && i + 1 < argc && set_guide(&opt_guide, argv[i + 1])) {
+			i++;
+		} else if (!strcmp(a, "--guide-hold") && i + 1 < argc && set_guide(&opt_guide_hold, argv[i + 1])) {
+			i++;
 		} else if (!strcmp(a, "--x360")) {
-			identity = &XBOX_360;
+			set_identity("360");
 		} else if (!strcmp(a, "--no-rumble")) {
 			opt_rumble = 0;
 		} else if (!strcmp(a, "--no-dinput")) {
@@ -1343,5 +1903,5 @@ int main(int argc, char **argv)
 			return 2;
 		}
 	}
-	return do_probe ? probe() : run();
+	return cmd == PROBE ? probe() : cmd == STATUS ? status() : cmd == CHECK ? 0 : run();
 }

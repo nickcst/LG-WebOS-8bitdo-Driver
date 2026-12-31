@@ -17,8 +17,18 @@ kill "$(pidof 8bitdo-driver)"; sleep 1
 check "boot hook starts it" '! up && $H && sleep 1 && up'
 sh /repo/install.sh -- --no-rumble --id 1234:abcd > /dev/null 2>&1
 check "update with options" 'tr "\0" " " < /proc/$(pidof 8bitdo-driver)/cmdline | grep -q -- "--no-rumble --id 1234:abcd"'
+sh /repo/install.sh > /dev/null 2>&1
+check "update without options keeps them" 'grep -q -- "--no-rumble --id 1234:abcd" $D/options'
+sh /repo/install.sh -- --pad nope > /dev/null 2>&1
+check "invalid options leave the working driver alone" 'up && grep -q -- "--no-rumble" $D/options'
+$D/8bitdo-start set --pad ds4 --guide app:com.example.game_1
+check "set changes options" 'tr "\0" " " < /proc/$(pidof 8bitdo-driver)/cmdline | grep -q -- "run --pad ds4 --guide app:com.example.game_1"'
+check "set rejects invalid options" '! $D/8bitdo-start set --pad nope 2>/dev/null && grep -q ds4 $D/options && up'
+check "status" '$D/8bitdo-start status | tee /dev/stderr | grep -q "^{\"options\":\"--pad ds4 --guide app:com.example.game_1\",\"driver\":{\"version\":\"[0-9.]*\",\"running\":true,\"adapters\":\[\],\"extra\":\"[^\"]*\",\"extraCount\":[0-9]*}}$"'
 check "only one instance" '[ $(pidof 8bitdo-driver | wc -w) = 1 ]'
 check "rejects shell characters in options" '! sh /repo/install.sh -- "x;reboot" 2>/dev/null'
+sh /repo/install.sh -- > /dev/null 2>&1
+check "bare -- resets options" '[ -z "$(cat $D/options)" ]'
 sh /repo/uninstall.sh
 check "uninstalls" '! up && [ ! -e $D ] && [ ! -e $H ]'
 [ $fail = 0 ] && echo "INSTALL PASSED" || echo "INSTALL FAILED"

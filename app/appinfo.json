@@ -1,0 +1,15 @@
+{
+  "id": "com.nickcst.eightbitdo",
+  "version": "0.0.0",
+  "vendor": "nickcst",
+  "type": "web",
+  "main": "index.html",
+  "title": "8BitDo Driver",
+  "appDescription": "Settings for 8BitDo controllers with a 2.4 GHz adapter",
+  "icon": "icon.png",
+  "largeIcon": "largeIcon.png",
+  "bgColor": "#0e1218",
+  "iconColor": "#0e1218",
+  "resolution": "1920x1080",
+  "disableBackHistoryAPI": true
+}
