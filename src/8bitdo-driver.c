@@ -84,6 +84,7 @@ struct guide {
 static struct guide opt_guide, opt_guide_hold;
 static int opt_rumble = 100;    /* strength in percent, 0 = not offered to apps */
 static int opt_keyboard = 1;    /* act as the TV remote while the on-screen keyboard is open */
+static int opt_power_on, opt_power_off;        /* the TV follows the controller */
 static int opt_deadzone;        /* percent of the stick's travel */
 static struct { unsigned vid, pid; } extra_ids[MAX_EXTRA_IDS];
 static int n_extra_ids;
@@ -382,8 +383,9 @@ struct source {
 	char kind;              /* 'x', 'k' or 'r', or 'b' for a standard button */
 	uint16_t pos;           /* byte * 8 + bit, key code, or index in BUTTONS */
 };
-static struct { struct source from; int to; } maps[MAX_MAPS];     /* to: in BUTTONS, -1 for nothing, or TO_REMOTE */
+static struct { struct source from; int to; } maps[MAX_MAPS];     /* to: in BUTTONS, -1 for nothing, or TO_... */
 #define TO_REMOTE (-2)          /* switch between controller and TV remote */
+#define TO_KEY (-3)             /* and below: press REMOTE_KEYS[RC_VOLUP + TO_KEY - to] */
 static int n_maps;
 static uint32_t remapped;       /* bit per BUTTONS entry: it is the source of a map */
 #define XINPUT_LEN 20
@@ -446,6 +448,10 @@ struct pad {
 	unsigned remote_wait;   /* held since before the switch: ignored until released */
 	uint8_t pad_wait[N_STATE];      /* the same for the other direction */
 	int64_t remote_next;    /* when a held arrow repeats */
+
+	/* the physical Guide button, which also turns the controller off */
+	int home_down;
+	int64_t home_since, home_let_go;
 
 	/* D-input */
 	struct input_absinfo abs[ABS_CNT];
@@ -575,6 +581,18 @@ static void open_app(const char *app)
 	dup2(2, 1);
 	execl("/bin/sh", "sh", "-c", script, "guide", app, (char *)NULL);
 	logmsg("cannot run sh: %s", strerror(errno));
+	_exit(127);
+}
+
+/* Call a TV service. The answer goes to the log. */
+static void luna(const char *call, const char *args)
+{
+	if (fork())
+		return;
+	signal(SIGCHLD, SIG_DFL);
+	dup2(2, 1);
+	execl("/bin/sh", "sh", "-c", "PATH=$PATH:/usr/bin:/usr/sbin:/bin\n"
+	      "echo \"$1: $(luna-send -n 1 \"luna://$1\" \"$2\" 2>&1)\"", "luna", call, args, (char *)NULL);
 	_exit(127);
 }
 
@@ -722,9 +740,11 @@ static void dead_zone(int *x, int *y)
 /* ---- TV remote. LG's on-screen keyboard ignores controllers, so while it is open the D-pad or
  * left stick, A and B act as the remote's arrows, OK and Back. They are written to the TV's own
  * remote control device: a new keyboard device could make the TV hide its on-screen one. */
-enum { RC_UP, RC_DOWN, RC_LEFT, RC_RIGHT, RC_OK, RC_BACK, N_REMOTE };
+enum { RC_UP, RC_DOWN, RC_LEFT, RC_RIGHT, RC_OK, RC_BACK, RC_VOLUP, RC_VOLDOWN, RC_MUTE, RC_POWER, N_REMOTE };
 #define RC_ARROWS (1u << RC_UP | 1u << RC_DOWN | 1u << RC_LEFT | 1u << RC_RIGHT)
-static const uint16_t REMOTE_KEYS[N_REMOTE] = { KEY_UP, KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_ENTER, 412 };
+static const uint16_t REMOTE_KEYS[N_REMOTE] = { KEY_UP, KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_ENTER, 412,
+	KEY_VOLUMEUP, KEY_VOLUMEDOWN, KEY_MUTE, KEY_POWER };
+#define RC_REPEATS (RC_ARROWS | 1u << RC_VOLUP | 1u << RC_VOLDOWN)
 static int keyboard_open, remote_fd = -1, remote_repeats;
 
 static int remote_open(void)
@@ -810,10 +830,10 @@ static unsigned remote_keys(const struct pad *p, const int *out)
 static void remote_update(struct pad *p, int *out)
 {
 	int i, v, toggle = 0, on;
-	unsigned keys;
+	unsigned keys, tv = 0;
 
 	for (i = 0; i < n_maps; i++) {
-		if (maps[i].to != TO_REMOTE)
+		if (maps[i].to > TO_REMOTE)
 			continue;
 		v = p->mapped >> i & 1;
 		if (maps[i].from.kind == 'b') {
@@ -821,7 +841,10 @@ static void remote_update(struct pad *p, int *out)
 			if (BUTTONS[maps[i].from.pos].value == 255)
 				v = v >= TRIGGER_KEY_AT;
 		}
-		toggle |= v;
+		if (maps[i].to == TO_REMOTE)
+			toggle |= v;
+		else if (v)
+			tv |= 1u << (RC_VOLUP + TO_KEY - maps[i].to);
 	}
 	if (toggle && !p->toggle_held)
 		p->remote_toggled ^= 1;
@@ -844,6 +867,8 @@ static void remote_update(struct pad *p, int *out)
 		keys = 0;
 	p->remote_wait &= keys;
 	keys &= ~p->remote_wait;
+	if (tv && remote_open())
+		keys |= tv;
 	if (keys != p->remote_sent) {
 		remote_send(p->remote_sent & ~keys, 0);
 		remote_send(keys & ~p->remote_sent, 1);
@@ -860,10 +885,56 @@ static void remote_update(struct pad *p, int *out)
 
 static void remote_repeat(struct pad *p, int64_t now)
 {
-	if (!(p->remote_sent & RC_ARROWS) || remote_repeats || now < p->remote_next)
+	if (!(p->remote_sent & RC_REPEATS) || remote_repeats || now < p->remote_next)
 		return;
-	remote_send(p->remote_sent & RC_ARROWS, 2);
+	remote_send(p->remote_sent & RC_REPEATS, 2);
 	p->remote_next = now + 110;
+}
+
+/* ---- TV power */
+#define OFF_HOLD_MS 2000        /* 8BitDo controllers turn off when Home is held for 3 s */
+#define OFF_LET_GO_MS 3000      /* and may still report its release before they do */
+#define IDLE_MIN_MS 5000
+static char tv_state[32];       /* as the TV calls it, without spaces; "" = unknown */
+static int tv_changing;
+static int64_t power_on_at, power_off_at, power_check_at, power_release;        /* 0 = not due */
+
+static int tv_standby(void)
+{
+	return strstr(tv_state, "Standby") || !strcmp(tv_state, "Suspend") || !strcmp(tv_state, "PowerOff");
+}
+
+static void power_key(void)
+{
+	if (!remote_open())
+		return;
+	remote_send(1u << RC_POWER, 1);
+	power_release = now_ms() + 100;
+}
+
+/* Remember when adapters wait for a controller. With one that was waiting for a while, a controller
+ * is really being turned on; otherwise the TV may just have switched the USB port off and on. */
+static int idle_before(const char *port, int waiting)
+{
+	static struct { char port[32]; int64_t since, seen; } tab[8];
+	static int next;
+	int64_t now = now_ms();
+	int i;
+
+	for (i = 0; i < 8; i++)
+		if (!strcmp(tab[i].port, port))
+			break;
+	if (!waiting)
+		return i < 8 && now - tab[i].seen < 15000 && tab[i].seen - tab[i].since >= IDLE_MIN_MS;
+	if (i == 8) {
+		i = next++ % 8;
+		snprintf(tab[i].port, sizeof tab[i].port, "%s", port);
+		tab[i].seen = 0;
+	}
+	if (!tab[i].seen || now - tab[i].seen > 5000)
+		tab[i].since = now;
+	tab[i].seen = now;
+	return 1;
 }
 
 /* Publish whatever changed since the last call. */
@@ -872,6 +943,13 @@ static void pad_flush(struct pad *p)
 	struct event ev[N_STATE + 3];   /* trigger buttons and EV_SYN come on top */
 	int out[N_STATE], i, n = 0;
 
+	if (p->state[K_MODE] && !p->home_down) {
+		p->home_down = 1;
+		p->home_since = now_ms();
+	} else if (!p->state[K_MODE] && p->home_down) {
+		p->home_down = 0;
+		p->home_let_go = now_ms();
+	}
 	assign_buttons(p, out);
 	if (opt_guide.kind != GUIDE_PASS || opt_guide_hold.kind != GUIDE_PASS)
 		guide_update(p, out);
@@ -1507,7 +1585,13 @@ static void detach(struct pad *p)
 {
 	if (p->usb < 0 && p->evdev < 0)
 		return;
-	logmsg("player %d: adapter disconnected", p->player);
+	int64_t now = now_ms(), end = p->home_down ? now : p->home_let_go;
+	int by_hand = p->home_since && end - p->home_since >= OFF_HOLD_MS && now - end <= OFF_LET_GO_MS;
+	logmsg("player %d: adapter disconnected%s", p->player, by_hand ? ", controller turned off by hand" : "");
+	if (by_hand && opt_power_off && !stopping)
+		power_off_at = now + 2000;
+	p->home_down = 0;
+	p->home_since = 0;
 	if (p->usb >= 0)
 		xinput_detach(p);
 	if (p->evdev >= 0)
@@ -1559,6 +1643,11 @@ static void attach(const struct usbdev *u, int evfd, const char *evname)
 		return;
 	}
 	p->expires = 0;
+	p->home_down = 0;
+	p->home_since = 0;
+	power_off_at = 0;
+	if (opt_power_on && idle_before(u->port, 0))
+		power_on_at = now_ms() + 1000;
 	logmsg("player %d: %04x:%04x \"%s\" on USB %s, %s", p->player, u->vid, u->pid, u->product,
 	       u->port, evfd >= 0 ? "D-input mode" : "X-input mode");
 }
@@ -1676,6 +1765,8 @@ static void scan(void)
 	n = scandir("/sys/bus/usb/devices", &ents, is_usb_dir, versionsort);
 	for (i = 0; i < n; free(ents[i++])) {
 		snprintf(path, sizeof path, "/sys/bus/usb/devices/%s", ents[i]->d_name);
+		if (!read_usbdev(path, &u) && is_ours(&u) && is_idle(&u) && !port_active(u.port))
+			idle_before(u.port, 1);
 		if (read_usbdev(path, &u) || u.ifnum < 0 || !is_ours(&u) || is_idle(&u) ||
 		    port_active(u.port) || retry_after(&u, 0) > now_ms())
 			continue;
@@ -1727,11 +1818,7 @@ static void on_signal(int sig)
 
 static void reload(void);
 
-/* ------------------------------------------------------------------ on-screen keyboard */
-
-static int ime_fd = -1;         /* what the TV reports about it, through luna-send */
-static pid_t ime_pid;
-static int64_t ime_retry;
+/* ------------------------------------------------------------------ what the TV reports */
 
 static void set_keyboard(int open)
 {
@@ -1748,69 +1835,162 @@ static void set_keyboard(int open)
 	}
 }
 
-static void ime_stop(void)
+/* "currentWidget":{"focus":true or false,...}, or NULL when there are no reports any more */
+static int keyboard_line(const char *s)
 {
-	if (ime_fd < 0)
+	const char *f = s ? strstr(s, "\"focus\":") : NULL;
+
+	if (s && !f)
+		return 0;
+	set_keyboard(f && !strncmp(f + 8, "true", 4));
+	return 1;
+}
+
+/* "state":"Active", "Active Standby", "Suspend", "Screen Off", ...; with "processing" on the way
+ * from one to another. Spaces are gone already. */
+static int power_line(const char *s)
+{
+	const char *f = s ? strstr(s, "\"state\":\"") : NULL;
+	char was[sizeof tv_state];
+
+	if (s && !f)
+		return 0;
+	strcpy(was, tv_state);
+	tv_state[0] = 0;
+	tv_changing = f && strstr(s, "\"processing\":");
+	if (f)
+		sscanf(f + 9, "%31[^\"]", tv_state);
+	if (strcmp(was, tv_state) && tv_state[0])
+		logmsg("the TV's power state is %s", tv_state);
+	return 1;
+}
+
+static struct watch {
+	const char *call;
+	int (*line)(const char *s);
+	int fd;
+	pid_t pid;
+	int64_t retry;
+	size_t len;
+	int complained;
+	char buf[4096];
+} watches[] = {
+	{ .call = "com.webos.service.ime/registerRemoteKeyboard", .line = keyboard_line, .fd = -1 },
+	{ .call = "com.webos.service.tvpower/power/getPowerState", .line = power_line, .fd = -1 },
+};
+#define N_WATCHES 2
+
+static void watch_stop(struct watch *w)
+{
+	if (w->fd < 0)
 		return;
-	close(ime_fd);
-	kill(ime_pid, SIGTERM);
-	ime_fd = -1;
-	set_keyboard(0);
+	close(w->fd);
+	kill(w->pid, SIGTERM);
+	w->fd = -1;
+	w->len = 0;
+	w->line(NULL);
 }
 
 /* A terminal instead of a pipe, so that luna-send does not hold back its output, and so that it
  * ends together with the driver. */
-static void ime_start(void)
+static void watch_start(struct watch *w)
 {
-	ime_retry = now_ms() + 30000;
-	ime_pid = forkpty(&ime_fd, NULL, NULL, NULL);
-	if (ime_pid < 0) {
-		static int complained;
-		if (!complained++)
-			logmsg("cannot watch the TV's keyboard: %s", strerror(errno));
-		ime_fd = -1;
+	w->retry = now_ms() + 30000;
+	w->pid = forkpty(&w->fd, NULL, NULL, NULL);
+	if (w->pid < 0) {
+		if (!w->complained++)
+			logmsg("cannot watch the TV's state: %s", strerror(errno));
+		w->fd = -1;
 		return;
 	}
-	if (!ime_pid) {
+	if (!w->pid) {
 		signal(SIGCHLD, SIG_DFL);
 		signal(SIGPIPE, SIG_DFL);
 		execl("/bin/sh", "sh", "-c", "PATH=$PATH:/usr/bin:/usr/sbin:/bin\n"
-		      "exec luna-send -i luna://com.webos.service.ime/registerRemoteKeyboard "
-		      "'{\"subscribe\":true}'", (char *)NULL);
+		      "exec luna-send -i luna://$1 '{\"subscribe\":true}'", "watch", w->call, (char *)NULL);
 		_exit(127);
 	}
-	fcntl(ime_fd, F_SETFD, FD_CLOEXEC);
-	fcntl(ime_fd, F_SETFL, O_NONBLOCK);
+	fcntl(w->fd, F_SETFD, FD_CLOEXEC);
+	fcntl(w->fd, F_SETFL, O_NONBLOCK);
 }
 
-/* Each message is one line with "currentWidget":{"focus":true or false,...} */
-static void ime_read(void)
+/* Each message is one line. */
+static void watch_read(struct watch *w)
 {
-	static char line[4096];
-	static size_t len;
-	static int complained;
-	char b[512], *f;
+	char b[512];
 	int n, i;
 
-	while ((n = read(ime_fd, b, sizeof b)) > 0) {
+	while ((n = read(w->fd, b, sizeof b)) > 0) {
 		for (i = 0; i < n; i++) {
 			if (b[i] != '\n') {
-				if (b[i] != ' ' && b[i] != '\r' && len < sizeof line - 1)
-					line[len++] = b[i];
+				if (b[i] != ' ' && b[i] != '\r' && w->len < sizeof w->buf - 1)
+					w->buf[w->len++] = b[i];
 				continue;
 			}
-			line[len] = 0;
-			len = 0;
-			if ((f = strstr(line, "\"focus\":")))
-				set_keyboard(!strncmp(f + 8, "true", 4));
-			else if (complained++ < 5)
-				logmsg("keyboard service: %.200s", line);
+			w->buf[w->len] = 0;
+			w->len = 0;
+			if (!w->line(w->buf) && w->complained++ < 5)
+				logmsg("%s: %.200s", w->call, w->buf);
 		}
 	}
 	if (n < 0 && (errno == EAGAIN || errno == EINTR))
 		return;
-	len = 0;
-	ime_stop();
+	watch_stop(w);
+}
+
+/* ------------------------------------------------------------------ TV power */
+
+/* Called all the time. Steps scheduled by attach() and detach() are due after a moment, so that a
+ * change that is already under way, by the remote for example, is not turned around. */
+static void power_timers(int64_t now)
+{
+	struct timespec t;
+	static int64_t asleep = -1;
+	int64_t gap;
+
+	/* the clocks differ by the time the whole TV was suspended */
+	clock_gettime(CLOCK_BOOTTIME, &t);
+	gap = t.tv_sec * 1000LL + t.tv_nsec / 1000000 - now_ms();
+	if (asleep >= 0 && gap - asleep > 2000)
+		logmsg("the TV was suspended for %d s; the driver cannot see controllers then",
+		       (int)((gap - asleep) / 1000));
+	asleep = gap;
+
+	if (power_release && now >= power_release) {
+		power_release = 0;
+		remote_send(1u << RC_POWER, 0);
+	}
+	if (power_on_at && now >= power_on_at) {
+		power_on_at = 0;
+		logmsg("controller turned on, TV is %s%s", tv_state[0] ? tv_state : "in an unknown state",
+		       tv_changing ? " (changing)" : "");
+		if (tv_changing)
+			;
+		else if (!strcmp(tv_state, "ScreenOff"))
+			luna("com.webos.service.tvpower/power/turnOnScreen", "{}");
+		else if (tv_standby())
+			power_key();
+	}
+	if (power_off_at && now >= power_off_at) {
+		int i, used = 0;
+		power_off_at = 0;
+		for (i = 0; i < MAX_PADS; i++)
+			used |= pads[i].usb >= 0 || pads[i].evdev >= 0;
+		if (used || tv_standby()) {
+			logmsg("the TV is left on: %s", used ? "a controller is in use" : "it is off already");
+		} else {
+			logmsg("controller turned off by hand, turning the TV off");
+			luna("com.webos.service.tvpower/power/powerOff", "{\"reason\":\"remoteKey\"}");
+			power_check_at = now + 5000;
+		}
+	}
+	if (power_check_at && now >= power_check_at) {
+		power_check_at = 0;
+		if (!strcmp(tv_state, "Active") && !tv_changing) {
+			logmsg("the TV is still on, trying the remote's power key");
+			power_key();
+		}
+	}
 }
 
 static int run(void)
@@ -1840,7 +2020,7 @@ static int run(void)
 	logmsg("8bitdo-driver %s started", VERSION);
 
 	while (!stopping) {
-		struct pollfd pfd[2 + 3 * MAX_PADS];
+		struct pollfd pfd[1 + N_WATCHES + 3 * MAX_PADS];
 		int64_t now = now_ms();
 		int timeout = SCAN_MS, n;
 
@@ -1853,12 +2033,18 @@ static int run(void)
 			scan();
 			next_scan = now_ms() + SCAN_MS;
 		}
-		if (!opt_keyboard)
-			ime_stop();
-		else if (ime_fd < 0 && now >= ime_retry)
-			ime_start();
+		for (i = 0; i < N_WATCHES; i++) {
+			struct watch *w = &watches[i];
+			if (i ? !opt_power_on && !opt_power_off : !opt_keyboard)
+				watch_stop(w);
+			else if (w->fd < 0 && now >= w->retry)
+				watch_start(w);
+			pfd[1 + 3 * MAX_PADS + i] = (struct pollfd){ .fd = w->fd, .events = POLLIN };
+		}
+		power_timers(now);
+		if (power_release)
+			timeout = 50;
 		pfd[0] = (struct pollfd){ .fd = uev, .events = POLLIN };
-		pfd[1 + 3 * MAX_PADS] = (struct pollfd){ .fd = ime_fd, .events = POLLIN };
 		for (i = 0; i < MAX_PADS; i++) {
 			struct pad *p = &pads[i];
 			now = now_ms();
@@ -1870,7 +2056,7 @@ static int run(void)
 				detach(p), p->dead = 0;
 			if (p->ufd >= 0 && p->expires && now >= p->expires)
 				pad_destroy(p);
-			if (p->remote_sent & RC_ARROWS) {
+			if (p->remote_sent & RC_REPEATS) {
 				remote_repeat(p, now);
 				timeout = timeout < 20 ? timeout : 20;
 			}
@@ -1892,7 +2078,7 @@ static int run(void)
 						timeout = timeout < 10 ? timeout : 10;
 			}
 		}
-		n = poll(pfd, 2 + 3 * MAX_PADS, timeout);
+		n = poll(pfd, 1 + N_WATCHES + 3 * MAX_PADS, timeout);
 		if (n <= 0)
 			continue;
 		if (pfd[0].revents) {
@@ -1900,8 +2086,9 @@ static int run(void)
 				;
 			next_scan = 0;
 		}
-		if (pfd[1 + 3 * MAX_PADS].revents)
-			ime_read();
+		for (i = 0; i < N_WATCHES; i++)
+			if (pfd[1 + 3 * MAX_PADS + i].revents)
+				watch_read(&watches[i]);
 		for (i = 0; i < MAX_PADS; i++) {
 			struct pad *p = &pads[i];
 			if (pfd[1 + 3 * i].revents) {
@@ -1919,7 +2106,8 @@ static int run(void)
 				pad_requests(p);
 		}
 	}
-	ime_stop();
+	for (i = 0; i < N_WATCHES; i++)
+		watch_stop(&watches[i]);
 	for (i = 0; i < MAX_PADS; i++) {
 		detach(&pads[i]);
 		pad_destroy(&pads[i]);
@@ -2261,11 +2449,13 @@ static void usage(void)
 	      "  --guide-hold ACTION  the same for a long press; pass sends it to the app in use\n"
 	      "  --map FROM:TO     make button FROM act as TO; repeatable. Buttons: a b x y lb rb lt rt back\n"
 	      "                    start guide l3 r3 up down left right. TO can also be none, or remote: switch\n"
-	      "                    between controller and TV remote. For an extra\n"
+	      "                    between controller and TV remote, or volup, voldown, mute. For an extra\n"
 	      "                    button (L4, R4, paddle), FROM is the name the log shows when it is\n"
 	      "                    pressed, e.g. x14.0, k132 or r10.0\n"
 	      "  --home-button     same as --guide home\n"
 	      "  --no-rumble       same as --rumble 0\n"
+	      "  --power-on        turning a controller on turns the TV on, if its standby allows that\n"
+	      "  --power-off       turning the controller off by holding Home turns the TV off\n"
 	      "  --no-keyboard     do not act as the TV remote while the on-screen keyboard is open\n"
 	      "  --no-dinput       leave adapters in D-input mode alone\n"
 	      "  --version\n", stderr);
@@ -2320,6 +2510,12 @@ static int add_map(const char *s)
 	maps[n_maps].to = find_button(to, strlen(to));
 	if (!strcmp(to, "remote"))
 		maps[n_maps].to = TO_REMOTE;
+	else if (!strcmp(to, "volup"))
+		maps[n_maps].to = TO_KEY;
+	else if (!strcmp(to, "voldown"))
+		maps[n_maps].to = TO_KEY - 1;
+	else if (!strcmp(to, "mute"))
+		maps[n_maps].to = TO_KEY - 2;
 	else if (maps[n_maps].to < 0 && strcmp(to, "none"))
 		return 0;
 	maps[n_maps++].from = from;
@@ -2355,6 +2551,7 @@ static int parse_options(int argc, char **argv)
 	verbose = opt_all = opt_swap = opt_deadzone = n_extra_ids = n_maps = 0;
 	remapped = 0;
 	opt_dinput = opt_keyboard = 1;
+	opt_power_on = opt_power_off = 0;
 	opt_rumble = 100;
 	opt_guide.kind = opt_guide_hold.kind = GUIDE_PASS;
 	identity = IDENTITIES;
@@ -2386,6 +2583,10 @@ static int parse_options(int argc, char **argv)
 			opt_rumble = 0;
 		} else if (!strcmp(a, "--no-dinput")) {
 			opt_dinput = 0;
+		} else if (!strcmp(a, "--power-on")) {
+			opt_power_on = 1;
+		} else if (!strcmp(a, "--power-off")) {
+			opt_power_off = 1;
 		} else if (!strcmp(a, "--no-keyboard")) {
 			opt_keyboard = 0;
 		} else if (!strcmp(a, "--id") && i + 1 < argc && n_extra_ids < MAX_EXTRA_IDS &&

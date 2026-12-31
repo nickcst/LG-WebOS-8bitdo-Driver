@@ -74,7 +74,7 @@ const check = (ok, what) => { console.log((ok ? 'ok    ' : 'FAIL  ') + what); if
   const waitOptions = async re => { for (let i = 0; i < 50; i++) { if (re.test(options())) return true; await page.waitForTimeout(100); } console.log('      options: ' + options()); return false; };
   const shot = name => page.waitForTimeout(250).then(() => page.screenshot({ path: path.join(shots, name + '.png') }));
   const focused = () => page.evaluate(() => { const e = document.querySelector('#dialog:not([hidden]) .focus') || document.querySelector('.focus'); return e.innerText; });
-  const row = async label => { for (let i = 0; i < 12; i++) await key('ArrowUp'); for (let i = 0; i < 12 && !(await focused()).startsWith(label); i++) await key('ArrowDown'); };
+  const row = async label => { for (let i = 0; i < 16; i++) await key('ArrowUp'); for (let i = 0; i < 16 && !(await focused()).startsWith(label); i++) await key('ArrowDown'); };
 
   await page.goto('file://' + path.join(repo, 'build/app/index.html'));
   check(await waitText('.setup h2', 'Install the driver'), 'offers to install the driver');
@@ -218,6 +218,21 @@ const check = (ok, what) => { console.log((ok ? 'ok    ' : 'FAIL  ') + what); if
   await shot('live');
   await page.evaluate(() => { window.pad = null; });
 
+  await page.mouse.move(5, 5);         // away from the lists
+  await page.waitForTimeout(500);      // what the controller just did is not done again for a key
+  await row('Controller turns the TV on'); await key('ArrowRight', 'ArrowDown', 'ArrowRight');
+  check(await waitOptions(/--power-on --power-off/), 'the TV follows the controller');
+  await shot('power');
+  await key('ArrowLeft', 'ArrowUp', 'ArrowLeft');
+  check(await waitOptions(/--rumble 0 --id 1234:abcd$/), 'or not');
+  await row('Button layout'); await key('Enter', 'Enter');
+  await key('ArrowDown', 'ArrowLeft', 'ArrowLeft');
+  check((await focused()) === 'TV volume up', 'TV volume is in the list');
+  await key('Enter');
+  check(await waitOptions(/--map a:volup/), 'a button changes the volume');
+  await key('Enter'); await shot('assign-tv');
+  await key('ArrowUp', 'ArrowRight', 'ArrowRight', 'Enter');
+  await page.keyboard.press('Escape');
   // going Home with a change that is not saved yet
   const hide = h => page.evaluate(v => { Object.defineProperty(document, 'hidden', { configurable: true, get: () => v });
     document.dispatchEvent(new Event('visibilitychange')); }, h);

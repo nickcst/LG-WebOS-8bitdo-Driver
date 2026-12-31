@@ -3,7 +3,7 @@
 Makes 8BitDo controllers work through their 2.4 GHz USB adapter on a **rooted** LG webOS TV.
 Written for a 55QNED85A6C.
 
-> **Status:** version 1.9.1 and its settings app, including rumble, are confirmed working on a 55QNED85A6C with an
+> **Status:** version 1.10.0 and its settings app, including rumble, are confirmed working on a 55QNED85A6C with an
 > 8BitDo adapter that shows up as `2dc8:301c` while idle. Other adapters and several players at once are only
 > tested with emulated adapters.
 
@@ -46,7 +46,7 @@ An LG firmware update can remove root, and the driver with it.
 
 ## Settings app
 
-**[Download version 1.9.1](https://github.com/nickcst/LG-WebOS-8bitdo-Driver/raw/main/dist/8bitdo-driver-1.9.1.ipk)** (.ipk)
+**[Download version 1.10.0](https://github.com/nickcst/LG-WebOS-8bitdo-Driver/raw/main/dist/8bitdo-driver-1.10.0.ipk)** (.ipk)
 
 ![The settings app](docs/app.png)
 
@@ -85,10 +85,12 @@ They replace all options set before. Without `--`, an update keeps the current o
 | `--pad TYPE` | Controller that apps see: `series` (default), `360`, `dualsense`, `ds4` or `switch` |
 | `--guide ACTION` | Short press of the Guide (Xbox) button: `pass` leaves it to the TV (default), `home` opens the Home screen, including one picked in [Home Chooser](https://github.com/webosbrew/home-chooser), `app:ID` opens an app, `button:NAME` acts as another button, `off` does nothing |
 | `--guide-hold ACTION` | The same for a long press (0.4 seconds or more). The default, `pass`, sends it to the app in use, for example to open a streaming app's menu. |
-| `--map FROM:TO` | Make a button act as another one; repeatable. Buttons: `a b x y lb rb lt rt back start guide l3 r3 up down left right`; `TO` can also be `none`, or `remote` to switch between controller and TV remote. For an extra button, `FROM` is the name the log shows when it is pressed, such as `x14.0`, `k132` or `r10.0`. |
+| `--map FROM:TO` | Make a button act as another one; repeatable. Buttons: `a b x y lb rb lt rt back start guide l3 r3 up down left right`; `TO` can also be `none`, `remote` to switch between controller and TV remote, or `volup`, `voldown` or `mute` for the TV's volume. For an extra button, `FROM` is the name the log shows when it is pressed, such as `x14.0`, `k132` or `r10.0`. |
 | `--swap-ab` | Swap A with B and X with Y |
 | `--deadzone N` | Ignore the inner N percent of the sticks (0 to 50) |
 | `--rumble N` | Rumble strength in percent; 0 turns it off |
+| `--power-on` | Turning a controller on turns the TV on. Only possible while the TV's standby keeps the driver running and the USB port powered |
+| `--power-off` | Turning the controller off by holding Home turns the TV off. A controller that turns itself off does not |
 | `--no-keyboard` | Do not act as the TV remote while the on-screen keyboard is open |
 | `--no-dinput` | Leave adapters in D-input mode alone |
 | `--id VID:PID` | Also handle this USB device (hex) |

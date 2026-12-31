@@ -15,6 +15,7 @@
   var BUTTONS = [['a', 'A'], ['b', 'B'], ['x', 'X'], ['y', 'Y'], ['lb', 'LB'], ['rb', 'RB'], ['lt', 'LT'], ['rt', 'RT'],
     ['up', 'D-pad up'], ['down', 'D-pad down'], ['left', 'D-pad left'], ['right', 'D-pad right'],
     ['l3', 'Left stick click'], ['r3', 'Right stick click'], ['back', 'View'], ['start', 'Menu'], ['guide', 'Guide']];
+  var TV_ACTIONS = { remote: 'TV remote on/off', volup: 'TV volume up', voldown: 'TV volume down', mute: 'TV mute' };
   /* what the same buttons are called on the emulated controller */
   var SONY = { a: 'Cross', b: 'Circle', x: 'Square', y: 'Triangle', lb: 'L1', rb: 'R1', lt: 'L2', rt: 'R2', l3: 'L3', r3: 'R3',
     back: 'Create', start: 'Options', guide: 'PS' };
@@ -319,7 +320,7 @@
   function targetName(t) {
     var own = LABELS[set.pad] || {};
     if (t === 'none') return 'Nothing';
-    if (t === 'remote') return 'TV remote on/off';
+    if (TV_ACTIONS[t]) return TV_ACTIONS[t];
     return own[t] || BUTTONS[indexOf(BUTTONS, t)][1];
   }
 
@@ -358,7 +359,12 @@
     add(pickRow('Stick dead zone', 'Raise this if a stick drifts by itself.', DEADZONE, getter('deadzone'), setter('deadzone')));
     add(actionRow('Test controller', 'See every button, stick and trigger work, and try the rumble.', testController));
     add(actionRow('Button layout', set.maps.length ? set.maps.length + (set.maps.length === 1 ? ' button' : ' buttons') + ' changed' :
-      'Change what any button does, also L4, R4 and paddles.', function () { layout(0); }));
+      'Change any button, L4, R4 and paddles too, or use one for TV volume.', function () { layout(0); }));
+    group('TV');
+    add(pickRow('Controller turns the TV on', 'When you turn it on. Needs Quick Start+, and not every TV allows it.',
+      [[false, 'Off'], [true, 'On']], getter('powerOn'), setter('powerOn')));
+    add(pickRow('Controller turns the TV off', 'When you hold its Home button to turn it off, not when it goes to sleep.',
+      [[false, 'Off'], [true, 'On']], getter('powerOff'), setter('powerOff')));
     group('Driver');
     add(actionRow('Diagnostics', 'What the TV sees, and the driver\u2019s log.', diagnostics));
     add(actionRow('Restart driver', 'Try this if the controller stops responding.', restart));
@@ -545,7 +551,7 @@
     var list = BUTTONS.map(function (b) { return [b[0], targetName(b[0])]; });
     list.push(['none', 'Nothing']);
     list.push(['reset', standard ? 'Standard' : 'Not set']);
-    list.push(['remote', targetName('remote')]);
+    Object.keys(TV_ACTIONS).forEach(function (t) { list.push([t, TV_ACTIONS[t]]); });
     listDialog(name + ' acts as', '', list, 4, function (to) {
       if (m >= 0) set.maps.splice(m, 1);
       if (to !== 'reset') set.maps.push({ from: from, to: to });

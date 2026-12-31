@@ -3,7 +3,7 @@ var Options = (function () {
   'use strict';
 
   function defaults() {
-    return { pad: 'series', guide: 'pass', guideHold: 'pass', swap: false, deadzone: 0, rumble: 100, maps: [], other: [] };
+    return { pad: 'series', guide: 'pass', guideHold: 'pass', swap: false, deadzone: 0, rumble: 100, powerOn: false, powerOff: false, maps: [], other: [] };
   }
 
   /* Options this app has no control for (--id, --all, ...) are kept as they are. */
@@ -17,6 +17,8 @@ var Options = (function () {
       case '--guide-hold': s.guideHold = w[++i]; break;
       case '--home-button': s.guide = 'home'; break;
       case '--swap-ab': s.swap = true; break;
+      case '--power-on': s.powerOn = true; break;
+      case '--power-off': s.powerOff = true; break;
       case '--deadzone': s.deadzone = +w[++i]; break;
       case '--rumble': s.rumble = +w[++i]; break;
       case '--no-rumble': s.rumble = 0; break;
@@ -39,6 +41,8 @@ var Options = (function () {
     if (s.swap) w.push('--swap-ab');
     if (s.deadzone) w.push('--deadzone', s.deadzone);
     if (s.rumble !== 100) w.push('--rumble', s.rumble);
+    if (s.powerOn) w.push('--power-on');
+    if (s.powerOff) w.push('--power-off');
     s.maps.forEach(function (m) { w.push('--map', m.from + ':' + m.to); });
     return w.concat(s.other).join(' ');
   }
