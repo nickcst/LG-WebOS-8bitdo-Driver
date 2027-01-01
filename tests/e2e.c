@@ -733,6 +733,58 @@ static void test_restart(const char *bin)
 	waitpid(drv, &st, 0);
 }
 
+/* The driver's own app can not see a Switch controller. */
+static void test_switch(const char *bin)
+{
+	static const uint8_t none[20] = { 0, 20 }, p_a[20] = { 0, 20, 0, 0x10 };
+	int rcu = plug_rcu(), fd, st;
+	struct emu *e;
+	pid_t drv;
+
+	setenv("OPTIONS_FILE", "/tmp/options", 1);
+	tell("/tmp/front", "{\"appId\":\"com.nickcst.eightbitdo\",\"returnValue\":true}");
+	drv = start(bin, "run", "--no-home-remote");
+	e = plug(2, 0x2dc8, 0x310b, "8BitDo Ultimate 2 Wireless", 0, 0x81, 0x02);
+	WAIT(e->awake && npads() == 1, 6000);
+	ms(1000);
+	fd = open_pad(0);
+	report(e, p_a, 20);
+	CHECK(WAIT(key(fd, BTN_A), 2000) && !key(rcu, KEY_ENTER), "the app gets a controller that it can see");
+	report(e, none, 20);
+	ms(100);
+	close(fd);
+	tell("/tmp/options", "--pad switch --no-home-remote");
+	kill(drv, SIGHUP);
+	ms(1200);
+	report(e, p_a, 20);
+	CHECK(WAIT(key(rcu, KEY_ENTER), 1000), "a Switch controller acts as the remote there, from the start");
+	report(e, none, 20);
+	CHECK(WAIT(!key(rcu, KEY_ENTER), 1000), "and lets go");
+	ms(2500);
+	fd = open_pad(0);
+	report(e, p_a, 20);
+	CHECK(WAIT(key(rcu, KEY_ENTER), 1000) && !key(fd, BTN_A), "also once the new pad is there");
+	report(e, none, 20);
+	output(bin, "test x");
+	ms(500);
+	report(e, p_a, 20);
+	CHECK(WAIT(key(fd, BTN_A), 1000) && !key(rcu, KEY_ENTER), "but not in the controller test");
+	report(e, none, 20);
+	ms(2500);
+	report(e, p_a, 20);
+	CHECK(WAIT(key(rcu, KEY_ENTER), 1000) && !key(fd, BTN_A), "until that ends");
+	report(e, none, 20);
+	tell("/tmp/front", "{\"appId\":\"com.example.game\",\"returnValue\":true}");
+	ms(1500);
+	report(e, p_a, 20);
+	CHECK(WAIT(key(fd, BTN_A), 2000) && !key(rcu, KEY_ENTER), "and other apps get the controller");
+	close(fd);
+	kill(drv, SIGTERM);
+	waitpid(drv, &st, 0);
+	unplug(e);
+	unsetenv("OPTIONS_FILE");
+}
+
 /* What the driver remembers over a loss of power. */
 static void test_history(const char *bin)
 {
@@ -783,6 +835,7 @@ int main(int argc, char **argv)
 	if (argc > 2) {
 		if (!strcmp(argv[2], "restart")) {
 			test_history(argv[1]);
+			test_switch(argv[1]);
 			test_restart(argv[1]);
 			return finish();
 		}

@@ -800,7 +800,12 @@ enum { RC_UP, RC_DOWN, RC_LEFT, RC_RIGHT, RC_OK, RC_BACK, RC_VOLUP, RC_VOLDOWN, 
 static const uint16_t REMOTE_KEYS[N_REMOTE] = { KEY_UP, KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_ENTER, 412,
 	KEY_VOLUMEUP, KEY_VOLUMEDOWN, KEY_MUTE, KEY_POWER };
 #define RC_REPEATS (RC_ARROWS | 1u << RC_VOLUP | 1u << RC_VOLDOWN)
-static int keyboard_open, home_open, remote_fd = -1, remote_repeats;
+/* The browser that runs TV apps leaves Nintendo controllers to code that only works with real ones, so
+ * the driver's own app can not see a virtual one. While it is in front, they act as the remote, too,
+ * except in its controller test. */
+#define OWN_APP "com.nickcst.eightbitdo"
+#define TEST_FILE "/tmp/8bitdo-driver.test"
+static int app_open, keyboard_open, home_open, remote_fd = -1, remote_repeats;
 
 static int remote_open(void)
 {
@@ -904,7 +909,7 @@ static void remote_update(struct pad *p, int *out)
 	if (toggle && !p->toggle_held)
 		p->remote_toggled ^= 1;
 	p->toggle_held = toggle;
-	on = (keyboard_open || home_open) ^ p->remote_toggled;
+	on = (keyboard_open || home_open || app_open) ^ p->remote_toggled;
 	if (!on && !p->remote && !p->remote_sent) {
 		keys = 0;
 	} else {
@@ -2100,10 +2105,26 @@ static int keyboard_line(const char *s)
 
 static char front_app[128], home_app[128];      /* home_app: the one chosen instead of LG's */
 
+/* test_input() marks when it runs, with a time in the future while it waits. */
+static int test_running(void)
+{
+	struct stat st;
+	struct timespec t;
+	int64_t age;
+
+	if (stat(TEST_FILE, &st))
+		return 0;
+	clock_gettime(CLOCK_REALTIME, &t);
+	age = (t.tv_sec - st.st_mtim.tv_sec) * 1000LL + (t.tv_nsec - st.st_mtim.tv_nsec) / 1000000;
+	return age < 1500 && age > -5000;
+}
+
 static void home_update(void)
 {
-	set_open(&home_open, front_app[0] && (!strcmp(front_app, home_app) ||
+	set_open(&home_open, opt_home_remote && front_app[0] && (!strcmp(front_app, home_app) ||
 		 !strcmp(front_app, "com.webos.app.home")), "Home screen");
+	set_open(&app_open, identity->vendor == 0x057e && !strcmp(front_app, OWN_APP) && !test_running(),
+		 "app for this driver");
 }
 
 /* "appId":"the app in front" */
@@ -2185,6 +2206,8 @@ static int watch_wanted(const struct watch *w)
 	if (w->line == keyboard_line)
 		return opt_keyboard;
 	if (w->line == power_line)
+		return 1;
+	if (w->line == front_line && identity->vendor == 0x057e)
 		return 1;
 	return opt_home_remote;
 }
@@ -2463,6 +2486,10 @@ static int run(void)
 		}
 		power_timers(now);
 		standby_note(now);
+		if (identity->vendor == 0x057e && !strcmp(front_app, OWN_APP)) {
+			home_update();          /* the controller test begins or ends */
+			timeout = timeout < 100 ? timeout : 100;
+		}
 		if (power_off_at)
 			timeout = 50;
 		if (watch_again) {
@@ -2796,6 +2823,20 @@ static int describe_pad(int fd, char *b, size_t len)
 			    steady(percent(fd, A_RX)), steady(percent(fd, A_RY)));
 }
 
+static void test_mark(int ms)
+{
+	struct timespec t[2];
+	int fd = open(TEST_FILE, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+
+	if (fd < 0)
+		return;
+	clock_gettime(CLOCK_REALTIME, &t[0]);
+	t[0].tv_sec += ms / 1000;
+	t[1] = t[0];
+	futimens(fd, t);
+	close(fd);
+}
+
 /* Print the state of the pads as JSON as soon as it is not the one with this key, or after a few
  * seconds. Called over and over, that shows input live. */
 static int test_input(const char *key)
@@ -2804,6 +2845,7 @@ static int test_input(const char *key)
 	int64_t end = now_ms() + 3000;
 	char b[4096], now[16];
 
+	test_mark(3000);
 	for (;;) {
 		uint32_t hash = 2166136261u;
 
@@ -2820,6 +2862,7 @@ static int test_input(const char *key)
 			break;
 		usleep(10000);
 	}
+	test_mark(0);
 	printf("{\"key\":\"%s\",\"pads\":[%s]}\n", now, b);
 	return 0;
 }
@@ -3079,6 +3122,7 @@ static void reload(void)
 		pad_flush(p);
 	}
 	logmsg("options changed");
+	home_update();
 }
 
 int main(int argc, char **argv)
