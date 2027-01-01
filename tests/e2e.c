@@ -583,6 +583,22 @@ static void test_tv(const char *bin)
 	ms(5500);
 	CHECK(!count(rcu, KEY_POWER, 1), "without the power key, which would turn it off");
 
+	/* while the app explains how to turn the controller off */
+	kill(drv, SIGUSR1);
+	ms(200);
+	close(fd);
+	WAIT(npads() == 1, 3000);
+	fd = open_pad(0);
+	report(e, home, 20);
+	ms(2600);
+	CHECK(!key(fd, BTN_MODE), "Home does nothing else then");
+	unplug(e);
+	ms(2000);
+	CHECK(luna_calls("powerOff") == 1, "and leaves the TV on");
+	e = plug(3, 0x2dc8, 0x310b, "8BitDo Ultimate 2 Wireless", 0, 0x81, 0x02);
+	WAIT(e->awake, 5000);
+	ms(7000);
+
 	/* an adapter that does not show that it waits, and a quick hand */
 	report(e, home, 20);
 	ms(2600);

@@ -46,7 +46,7 @@ An LG firmware update can remove root, and the driver with it.
 
 ## Settings app
 
-**[Download version 1.13.1](https://github.com/nickcst/LG-WebOS-8bitdo-Driver/raw/main/dist/8bitdo-driver-1.13.1.ipk)** (.ipk)
+**[Download version 1.14.0](https://github.com/nickcst/LG-WebOS-8bitdo-Driver/raw/main/dist/8bitdo-driver-1.14.0.ipk)** (.ipk)
 
 ![The settings app](docs/app.png)
 
@@ -64,6 +64,9 @@ you choose "Remove driver" in the app or run `uninstall.sh`.
 **Test controller** shows every button, trigger and stick as apps get them, and lets the controller rumble.
 
 ![The controller test](docs/test.png)
+
+**Controller mode** leads you step by step from X-input to D-input mode or back, and **Turn the controller off** shows
+how to do that. While these are open, the TV stays on even if the controller normally turns it off.
 
 **L4, R4 and paddles:** in the button layout, choose the button and press it when asked. In
 X-input mode the controller usually turns these into standard buttons itself, so the TV cannot tell

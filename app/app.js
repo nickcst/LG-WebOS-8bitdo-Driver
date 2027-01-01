@@ -63,7 +63,7 @@
   /* Run the installed 8bitdo-start with the given arguments. */
   function driver(args, done) {
     exec('for d in ' + DIRS + '; do [ -f $d/8bitdo-start ] || continue; ' +
-      'grep -q "^status)" $d/8bitdo-start || { echo \'{"old":true}\'; exit 0; }; ' +
+      'grep -q "^status" $d/8bitdo-start || { echo \'{"old":true}\'; exit 0; }; ' +
       'sh $d/8bitdo-start ' + args + '; exit $?; done; echo \'{"missing":true}\'', done);
   }
 
@@ -319,19 +319,79 @@
     return it;
   }
 
-  /* X-input or D-input is chosen on the controller; nothing the TV could send changes it. */
+  /* X-input or D-input is chosen on the controller; nothing the TV could send changes it. So lead
+   * through it, and follow what the controller does. */
   function modeOf() {
     var it = actionRow('Controller mode', 'D-input is needed for L4, R4 and paddles.', function () {
-      var now = adapterMode();
-      message(now ? 'The controller is in ' + MODES[now] + ' mode' : 'No controller is connected',
-        'The mode is chosen on the controller, not on the TV. Turn the controller off, then hold B while you turn it on for ' +
-        'D-input, or X for X-input (Xpad). Do this off the charging dock. Many controllers go back to X-input ' +
-        'the next time they are turned on.');
+      var now = adapterMode(), list = [];
+      if (now !== 'dinput') list.push(['Switch to D-input', function () { switchOff('dinput'); }, true]);
+      if (now !== 'xinput') list.push(['Switch to X-input', function () { switchOff('xinput'); }, !list.length]);
+      list.push(['Close', closeDialog]);
+      buttons(openDialog(now ? 'The controller is in ' + MODES[now] + ' mode' : 'The controller is off',
+        'D-input has L4, R4 and the paddles as buttons of their own. X-input (Xpad) is what most controllers start in. ' +
+        'The mode is chosen while the controller is turned on; these steps show you how.'), list);
     }), value = el('em');
     it.el.insertBefore(value, it.el.lastElementChild);
     it.draw = function () { value.textContent = MODES[adapterMode()] || 'Off'; };
     it.draw();
     return it;
+  }
+
+  /* While dialog d is open, tell done(mode) the controller's mode, and keep its Home button from doing
+   * anything on the TV. Adapters change more than once, so only what stays counts. */
+  function follow(d, done) {
+    var timer, last;
+    d.box.insertBefore(el('div', 'pulse'), d.box.lastElementChild);
+    d.closed = function () { clearTimeout(timer); };
+    (function poll() {
+      driver('quiet', function (err, out) {
+        var mode;
+        if (dialog !== d) return;
+        try { info = JSON.parse(out); mode = adapterMode(); } catch (e) { mode = last; }
+        showStatus();
+        if (mode === last) done(mode);
+        last = mode;
+        if (dialog === d) timer = setTimeout(poll, 700);
+      });
+    })();
+  }
+
+  var HOLD_HOME = 'Hold its Home button for about 3 seconds, until its lights go out. ';
+
+  function switchOff(to) {
+    var d;
+    if (!adapterMode()) { switchOn(to); return; }
+    d = openDialog('1. Turn the controller off', HOLD_HOME + 'The TV stays on.');
+    buttons(d, [['Cancel', closeDialog]]);
+    follow(d, function (mode) { if (!mode) switchOn(to); });
+  }
+
+  function switchOn(to) {
+    var d = to === 'dinput' ?
+      openDialog('2. Hold B and press Home', 'Take the controller off its charging dock first. Keep holding B until this page changes.') :
+      openDialog('2. Press Home', 'Turn the controller on with Home alone, without holding another button.');
+    buttons(d, [['Cancel', closeDialog]]);
+    d.back = function () {};            // B is held on purpose
+    follow(d, function (mode) {
+      var ok = mode === to, e;
+      if (!mode) return;
+      e = openDialog(ok ? 'Done: ' + MODES[to] + ' mode' : 'The controller started in ' + MODES[mode] + ' mode',
+        ok ? to === 'dinput' ? 'If it starts in X-input mode the next time you turn it on, do this again.' : '' :
+          to === 'dinput' ? 'Press and hold B first, then press Home, and keep holding B. If it never works, the controller and its ' +
+          'adapter may need an update from 8BitDo.' : 'Try again. Some controllers want you to hold X while you press Home.');
+      buttons(e, ok ? [['Close', closeDialog, true]] : [['Try again', function () { switchOff(to); }, true], ['Close', closeDialog]]);
+      e.back = function () {};
+      setTimeout(function () { e.back = closeDialog; }, 2500);
+    });
+  }
+
+  function offHelp() {
+    var d;
+    if (!adapterMode()) { toast('The controller is off'); return; }
+    d = openDialog('Turn the controller off', HOLD_HOME + 'The TV stays on as long as this page is open. ' +
+      'If you do not use the controller, it turns itself off after a while, usually 15 minutes.');
+    buttons(d, [['Close', closeDialog, true]]);
+    follow(d, function (mode) { if (!mode) { closeDialog(); toast('The controller is off'); } });
   }
 
   /* The name of a button on the emulated controller. */
@@ -379,6 +439,7 @@
     add(actionRow('Button layout', set.maps.length ? set.maps.length + (set.maps.length === 1 ? ' button' : ' buttons') + ' changed' :
       'Change any button, L4, R4 and paddles too, or use one for TV volume.', function () { layout(0); }));
     add(modeRow = modeOf());
+    add(actionRow('Turn the controller off', 'How to do it, with the TV staying on.', offHelp));
     group('TV');
     add(pickRow('Controller turns the TV on', 'Needs Quick Start+. Try \u201cAlso asleep\u201d if On does not work; not every TV allows it.',
       [[false, 'Off'], ['on', 'On'], ['asleep', 'Also asleep']], getter('powerOn'), setter('powerOn')));

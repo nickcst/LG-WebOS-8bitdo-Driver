@@ -90,7 +90,10 @@ static int opt_usb_wake;        /* the adapter may end the TV's sleep */
 static int opt_deadzone;        /* percent of the stick's travel */
 static struct { unsigned vid, pid; } extra_ids[MAX_EXTRA_IDS];
 static int n_extra_ids;
-static volatile sig_atomic_t stopping, reloading;
+static volatile sig_atomic_t stopping, reloading, quiet;
+#define QUIET_MS 10000
+static int64_t quiet_until;     /* SIGUSR1: the app explains how to turn the controller off and on, so that
+				 * its Home button does nothing else for a while */
 
 /* ------------------------------------------------------------------ helpers */
 
@@ -739,6 +742,13 @@ static void guide_update(struct pad *p, int *out)
 	int down = out[K_MODE];
 
 	out[K_MODE] = 0;
+	if (now < quiet_until) {
+		p->guide_held = down;
+		p->guide_long = 1;      /* nor when it is released later */
+		p->guide_follow = 0;
+		p->guide_sent = 0;
+		return;
+	}
 	if (down && !p->guide_held) {
 		p->guide_since = now;
 		p->guide_long = p->guide_follow = 0;
@@ -1086,7 +1096,7 @@ static void pad_flush(struct pad *p)
 		p->home_let_go = now_ms();
 	}
 	assign_buttons(p, out);
-	if (opt_guide.kind != GUIDE_PASS || opt_guide_hold.kind != GUIDE_PASS)
+	if (opt_guide.kind != GUIDE_PASS || opt_guide_hold.kind != GUIDE_PASS || p->guide_held || now_ms() < quiet_until)
 		guide_update(p, out);
 	if (opt_deadzone) {
 		dead_zone(&out[A_X], &out[A_Y]);
@@ -1725,7 +1735,9 @@ static void detach(struct pad *p)
 	int by_hand = p->home_since && end - p->home_since >= OFF_HOLD_MS && now - end <= OFF_LET_GO_MS;
 	logmsg("player %d: adapter disconnected%s", p->player, by_hand ? ", controller turned off by hand" : "");
 	went_away(p->port, by_hand);
-	if (by_hand && opt_power_off && !stopping)
+	if (by_hand && opt_power_off && now < quiet_until)
+		logmsg("the TV is left on, as the app asked");
+	else if (by_hand && opt_power_off && !stopping)
 		power_off_at = now + 400;       /* unless it comes right back */
 	p->home_down = 0;
 	p->home_since = 0;
@@ -1963,6 +1975,8 @@ static void on_signal(int sig)
 {
 	if (sig == SIGHUP)
 		reloading = 1;
+	else if (sig == SIGUSR1)
+		quiet = 1;
 	else
 		stopping = 1;
 }
@@ -2314,6 +2328,7 @@ static int run(void)
 	signal(SIGTERM, on_signal);
 	signal(SIGINT, on_signal);
 	signal(SIGHUP, on_signal);
+	signal(SIGUSR1, on_signal);
 	signal(SIGPIPE, SIG_IGN);
 	signal(SIGCHLD, SIG_IGN);       /* reap open_app() children automatically */
 	uev = open_uevents();
@@ -2328,6 +2343,10 @@ static int run(void)
 			reloading = 0;
 			reload();
 			next_scan = 0;
+		}
+		if (quiet) {
+			quiet = 0;
+			quiet_until = now + QUIET_MS;
 		}
 		if (now >= next_scan) {
 			scan();

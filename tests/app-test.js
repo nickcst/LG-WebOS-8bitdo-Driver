@@ -50,7 +50,8 @@ const check = (ok, what) => { console.log((ok ? 'ok    ' : 'FAIL  ') + what); if
     if (/\/uninstall\.sh/.test(command)) { fs.rmSync(dir, { recursive: true }); fs.mkdirSync(dir); return { returnValue: true, stdoutString: '' }; }
     const r = spawnSync('sh', ['-c', command.split('/var/lib/webosbrew/8bitdo').join(dir)], { encoding: 'utf8' });
     if (r.status) return { returnValue: false, errorText: 'exit ' + r.status, stdoutString: r.stdout, stderrString: r.stderr };
-    if (/8bitdo-start status/.test(command) && /"driver"/.test(r.stdout)) {
+    if (/8bitdo-start quiet/.test(command)) tv.quiet = true;
+    if (/8bitdo-start (status|quiet)/.test(command) && /"driver"/.test(r.stdout)) {
       const s = JSON.parse(r.stdout);           // throws if the real output is not JSON
       Object.assign(s.driver, { running: true, adapters: [{ port: '1-1', id: '2dc8:310a', product: 'x', state: tv.state }] });
       if (tv.version) s.driver.version = tv.version;
@@ -253,9 +254,28 @@ const check = (ok, what) => { console.log((ok ? 'ok    ' : 'FAIL  ') + what); if
 
   await row('Controller mode');
   check(/X-input/.test(await focused()), 'shows the controller\u2019s mode');
-  tv.state = 'dinput';
-  check(await waitText('.focus em', 'D-input'), 'and when it changes');
   await key('Enter'); await shot('mode'); await key('Enter');
+  check(await waitText('.box h2', '1. Turn the controller off') && tv.quiet !== undefined, 'leads to D-input mode: off');
+  await page.waitForTimeout(1500); await shot('mode-off');
+  check(await page.locator('.box h2', { hasText: '1. Turn' }).isVisible(), 'waits for the controller');
+  tv.state = 'idle';
+  check(await waitText('.box h2', '2. Hold B'), 'then on');
+  await shot('mode-on');
+  await page.keyboard.press('Escape');
+  check(await page.locator('.box h2', { hasText: '2. Hold B' }).isVisible(), 'the held B does not cancel');
+  tv.state = 'xinput';
+  check(await waitText('.box h2', 'started in X-input'), 'tells when it did not work');
+  await shot('mode-wrong'); await key('Enter');
+  await waitText('.box h2', '1. Turn'); tv.state = 'idle';
+  await waitText('.box h2', '2. Hold B'); tv.state = 'dinput';
+  check(await waitText('.box h2', 'Done: D-input'), 'and when it did');
+  await key('Enter');
+  check(await waitText('.focus em', 'D-input'), 'shows the new mode');
+  await row('Turn the controller off'); await key('Enter');
+  await page.waitForTimeout(1500); await shot('off');
+  tv.state = 'idle';
+  check(await waitText('#toast', 'The controller is off') && !(await page.locator('#dialog').isVisible()), 'explains how to turn it off');
+  tv.state = 'dinput'; await page.waitForTimeout(4500);
   await row('Diagnostics'); await key('Enter');
   check(await waitText('.log', 'Log:'), 'diagnostics');
   await key('Enter');
