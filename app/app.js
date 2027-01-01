@@ -383,8 +383,8 @@
     var d, before = connected();
     if (!adapterMode()) { switchOn(to, {}); return; }
     d = openDialog('1. Turn the controller off', HOLD_HOME + 'The TV stays on. ' +
-      'If this page does not change then, choose Next with the remote control.');
-    buttons(d, [['Cancel', closeDialog], ['Next', function () { switchOn(to, connected()); }]]);
+      'If this page does not change then, go on anyway: ' + (to === 'dinput' ? 'hold B and press Home.' : 'press Home.'));
+    buttons(d, [['Cancel', closeDialog]]);
     follow(d, function (on) {
       var port = missing(on, before, true);
       if (port) switched(to, on[port]);         // already on again
@@ -729,16 +729,30 @@
 
   /* In the order of the Gamepad API, which the driver's "test" command shares. */
   var TEST_ORDER = ['a', 'b', 'x', 'y', 'lb', 'rb', 'lt', 'rt', 'back', 'start', 'l3', 'r3', 'up', 'down', 'left', 'right', 'guide'];
-  var HOLD_B_MS = 1500;
+  var HOLD_B_MS = 3000;
   /* Controller presses also arrive as remote-control keys, a little before or after their state. */
   var KEY_DELAY = 400, KEY_WINDOW = 900;
 
+  /* What ends the test when it is held: what the controller's B does, and whatever acts as B. Start if
+   * neither is a button that the test can see. */
+  function leaveButtons() {
+    var m = mapOf('b'), to = m < 0 ? usual('b') : set.maps[m].to, list = [];
+    if (TEST_ORDER.indexOf(to) >= 0) list.push(TEST_ORDER.indexOf(to));
+    if (to !== 'b' && (set.swap && mapOf('a') < 0 || set.maps.some(function (x) { return x.to === 'b'; }))) list.push(1);
+    return list.length ? list : [TEST_ORDER.indexOf('start')];
+  }
+
   function testController() {
     var d, left, right, grid, hint, sticks, chips = [], seen = {}, count = 0, timer, key = '0',
-      active = 0, heldA = true, heldB = 0, rumbling = false, pulled = [false, false], live = null, lastPads = 0;
+      active = 0, heldA = true, heldB = 0, rumbling = false, pulled = [false, false], live = null, lastPads = 0, leavers, leaveName, leaving;
     if (saveTimer || saving) { toast('Saving first'); setTimeout(function () { if (!dialog) testController(); }, 1500); return; }
     d = openDialog('Test controller', 'Press every button, move both sticks, and press A or pull LT or RT to feel the rumble.', true);
     d.box.classList.add('test');
+    leavers = leaveButtons();
+    leaveName = leavers[0] === TEST_ORDER.indexOf('start') && mapOf('b') >= 0 ? targetName('start') : 'B';
+    leaving = el('p', 'leave');
+    d.box.appendChild(leaving);
+    sayLeave(0);
     left = el('div', 'test-art');
     left.innerHTML = Controller.svg(set.pad);
     right = el('div');
@@ -773,8 +787,14 @@
     d.closed = function () { clearTimeout(timer); };
 
     function say(text) {
-      hint.textContent = text || count + ' of ' + chips.length + ' tested. Press Guide last: it still does what you set. Leave with Back on the remote, or hold ' +
-        targetName('b') + '.';
+      hint.textContent = text || count + ' of ' + chips.length + ' tested. Press Guide last: it still does what you set.';
+    }
+
+    function sayLeave(held) {
+      var text = held > 300 ? 'Keep holding to close: ' + Math.ceil((HOLD_B_MS - held) / 1000) :
+        'To close, hold ' + leaveName + ' on the controller for 3 seconds';
+      if (leaving.textContent !== text) leaving.textContent = text;
+      leaving.classList.toggle('on', held > 300);
     }
 
     function rumble(strong, weak) {
@@ -816,12 +836,13 @@
       });
       heldA = !!(pad && pad.buttons[0] && pad.buttons[0].pressed);
       if (any) active = Date.now();
-      if (pad && pad.buttons[1] && pad.buttons[1].pressed) {
+      if (pad && leavers.some(function (i) { return pad.buttons[i] && pad.buttons[i].pressed; })) {
         heldB = heldB || Date.now();
-        if (Date.now() - heldB > HOLD_B_MS) { closeDialog(); ignoreKeysUntil = Date.now() + 1000; }
+        if (Date.now() - heldB >= HOLD_B_MS) { closeDialog(); ignoreKeysUntil = Date.now() + 1000; return; }
       } else {
         heldB = 0;
       }
+      sayLeave(heldB ? Date.now() - heldB : 0);
     };
     /* The driver reports only changes, so time has to pass here for a held button. */
     d.tick = function () { if (live) d.input(live); };

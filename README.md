@@ -46,7 +46,7 @@ An LG firmware update can remove root, and the driver with it.
 
 ## Settings app
 
-**[Download version 1.14.3](https://github.com/nickcst/LG-WebOS-8bitdo-Driver/raw/main/dist/8bitdo-driver-1.14.3.ipk)** (.ipk)
+**[Download version 1.14.4](https://github.com/nickcst/LG-WebOS-8bitdo-Driver/raw/main/dist/8bitdo-driver-1.14.4.ipk)** (.ipk)
 
 ![The settings app](docs/app.png)
 

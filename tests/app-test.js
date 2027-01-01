@@ -127,6 +127,7 @@ const check = (ok, what) => { console.log((ok ? 'ok    ' : 'FAIL  ') + what); if
   check(await waitText('.hint', 'No controller found'), 'test: says when no controller is there');
   tv.pads = [none()];
   check(await waitText('.hint', '0 of 17'), 'test: finds the controller');
+  check(/hold B .* 3 seconds/.test(await text('.leave')), 'test: tells how to close it');
   await press([0, 12], [100, -50, 0, 0]);
   check(await page.evaluate(() => document.querySelectorAll('.chip.on').length === 2 && document.querySelector('.test-art [data-b="0"]').classList.contains('on')) &&
     (await text('.stick-test:first-child span')) === '100, -50', 'test: shows buttons and sticks');
@@ -148,7 +149,10 @@ const check = (ok, what) => { console.log((ok ? 'ok    ' : 'FAIL  ') + what); if
     window.pad = { mapping: 'standard', buttons: b, axes: [0, 0, 0, 0] }; });
   await page.waitForTimeout(500);
   check(await page.locator('.chip.on').count() === 1, 'test: works with the browser\'s gamepad');
-  await page.waitForTimeout(1500);
+  await page.waitForTimeout(1000);
+  check(/Keep holding to close: 2/.test(await text('.leave')), 'test: counts down while B is held');
+  await shot('test-leave');
+  await page.waitForTimeout(1700);
   check(!(await page.locator('#dialog').isVisible()), 'test: holding B leaves');
   await page.keyboard.press('Escape');         // the TV's version of the same B, still held
   await page.waitForTimeout(100);
