@@ -28,7 +28,9 @@
 #include <linux/input.h>
 #include <linux/uinput.h>
 
-#define VHCI "/sys/devices/platform/vhci_hcd.0/"
+/* without the number in old kernels */
+#define VHCI_FILE(name) (access("/sys/devices/platform/vhci_hcd.0", F_OK) ? "/sys/devices/platform/vhci_hcd/" name : \
+	"/sys/devices/platform/vhci_hcd.0/" name)
 #define MAXQ 64
 
 static int failures;
@@ -259,7 +261,7 @@ static struct emu *plug(int port, uint16_t vid, uint16_t pid, const char *produc
 	e->sock = sv[1];
 	pthread_create(&e->thr, NULL, emu_main, e);
 	snprintf(b, sizeof b, "%d %d %d %d", port, sv[0], (1 << 16) | (port + 2), 2);
-	for (int i = 0; wr(VHCI "attach", b); i++) {    /* a port takes a moment to become free */
+	for (int i = 0; wr(VHCI_FILE("attach"), b); i++) {    /* a port takes a moment to become free */
 		if (i == 30)
 			perror("vhci attach"), exit(3);
 		usleep(100000);
@@ -272,7 +274,7 @@ static void unplug(struct emu *e)
 {
 	char b[16];
 	snprintf(b, sizeof b, "%d", e->port);
-	wr(VHCI "detach", b);
+	wr(VHCI_FILE("detach"), b);
 	pthread_join(e->thr, NULL);
 	close(e->sock);
 }
@@ -455,7 +457,12 @@ static int plug_rcu(void)
 		ioctl(fd, UI_SET_EVBIT, EV_KEY);
 		for (i = 0; i < 10; i++)
 			ioctl(fd, UI_SET_KEYBIT, keys[i]);
-		if (ioctl(fd, UI_DEV_SETUP, &s) || ioctl(fd, UI_DEV_CREATE))
+		if (ioctl(fd, UI_DEV_SETUP, &s)) {      /* before Linux 4.5 */
+			struct uinput_user_dev u = { .name = "LGE RCU" };
+			if (write(fd, &u, sizeof u) < 0)
+				return -1;
+		}
+		if (ioctl(fd, UI_DEV_CREATE))
 			return -1;
 	}
 	ms(300);

@@ -509,11 +509,39 @@ struct pad {
 
 static struct pad pads[MAX_PADS];
 
+/* Kernels before 4.5, as in webOS 5 and older, do not know UI_DEV_SETUP and UI_ABS_SETUP. They want
+ * it all in one structure, and start every axis at 0, which need not be its centre. */
+static int uinput_old(int fd, const struct uinput_setup *s, const struct input_absinfo *abs)
+{
+	struct uinput_user_dev d = { .id = s->id, .ff_effects_max = s->ff_effects_max };
+	struct input_event ev[N_STATE - A_X + 1];
+	int i, n = 0;
+
+	memset(ev, 0, sizeof ev);
+	memcpy(d.name, s->name, sizeof d.name);
+	for (i = 0; i < N_STATE - A_X; i++) {
+		d.absmin[AXES[i]] = abs[i].minimum;
+		d.absmax[AXES[i]] = abs[i].maximum;
+		d.absfuzz[AXES[i]] = abs[i].fuzz;
+		d.absflat[AXES[i]] = abs[i].flat;
+		if (!abs[i].value)
+			continue;
+		ev[n].type = EV_ABS;
+		ev[n].code = AXES[i];
+		ev[n++].value = abs[i].value;
+	}
+	if (write(fd, &d, sizeof d) != sizeof d || ioctl(fd, UI_DEV_CREATE))
+		return -1;
+	if (n && write(fd, ev, (n + 1) * sizeof *ev) < 0) { }
+	return 0;
+}
+
 static int uinput_try(struct pad *p, int rumble)
 {
 	const struct identity *id = identity;
 	struct uinput_setup s = { .id = { BUS_USB, id->vendor, id->product, id->version } };
-	int fd = open_uinput(O_RDWR | O_NONBLOCK), i, bad;
+	struct input_absinfo abs[N_STATE - A_X] = { { 0 } };
+	int fd = open_uinput(O_RDWR | O_NONBLOCK), i, bad, old = 0;
 
 	if (fd < 0)
 		return -1;
@@ -541,16 +569,19 @@ static int uinput_try(struct pad *p, int rumble)
 			a.absinfo.value = axis_value(i, 0);
 		}
 		bad |= ioctl(fd, UI_SET_ABSBIT, a.code);
-		bad |= ioctl(fd, UI_ABS_SETUP, &a);
+		old |= ioctl(fd, UI_ABS_SETUP, &a);
+		abs[i - A_X] = a.absinfo;
 	}
 	if (rumble) {
 		bad |= ioctl(fd, UI_SET_EVBIT, EV_FF) | ioctl(fd, UI_SET_FFBIT, FF_RUMBLE);
 		s.ff_effects_max = MAX_EFFECTS;
 	}
 	strcpy(s.name, identity->name);
-	bad |= ioctl(fd, UI_SET_PHYS, "8bitdo-driver/input0");
-	bad |= ioctl(fd, UI_DEV_SETUP, &s);
-	if (bad || ioctl(fd, UI_DEV_CREATE)) {
+	/* 64-bit kernels before 4.15 know only the number that this has for 64-bit programs */
+	bad |= ioctl(fd, UI_SET_PHYS, "8bitdo-driver/input0") &&
+	       ioctl(fd, _IOW(UINPUT_IOCTL_BASE, 108, uint64_t), "8bitdo-driver/input0");
+	old = old || ioctl(fd, UI_DEV_SETUP, &s);
+	if (bad || (old ? uinput_old(fd, &s, abs) : ioctl(fd, UI_DEV_CREATE))) {
 		int e = errno;
 		close(fd);
 		errno = e;
