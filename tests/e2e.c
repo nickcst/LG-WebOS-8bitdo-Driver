@@ -740,6 +740,26 @@ static void test_restart(const char *bin)
 	waitpid(drv, &st, 0);
 }
 
+/* An adapter in D-input mode that the kernel failed to set up. */
+static void test_repair(const char *bin)
+{
+	struct emu *e = plug(1, 0x2dc8, 0x6012, "8BitDo Ultimate 2 Wireless", 3, 0x81, 0);
+	pid_t drv;
+	int st;
+
+	ms(1500);
+	CHECK(strstr(output(bin, "status"), "\"dinput\"") != NULL, "a D-input controller is seen without the driver");
+	CHECK(!wr("/sys/bus/usb/drivers/usbhid/unbind", "1-2:1.0"), "the kernel gives it up");
+	ms(300);
+	CHECK(strstr(output(bin, "status"), "\"connecting\"") != NULL, "that is not the same as off");
+	drv = start(bin, "run", NULL);
+	CHECK(WAIT(npads() >= 1 && strstr(output(bin, "status"), "\"dinput\""), 12000), "the driver has it set up again");
+	kill(drv, SIGTERM);
+	waitpid(drv, &st, 0);
+	unplug(e);
+	ms(500);
+}
+
 /* The driver's own app can not see a Switch controller. */
 static void test_switch(const char *bin)
 {
@@ -842,6 +862,7 @@ int main(int argc, char **argv)
 	if (argc > 2) {
 		if (!strcmp(argv[2], "restart")) {
 			test_history(argv[1]);
+			test_repair(argv[1]);
 			test_switch(argv[1]);
 			test_restart(argv[1]);
 			return finish();

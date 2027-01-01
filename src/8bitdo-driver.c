@@ -1634,6 +1634,32 @@ static int open_hidraw(const char *evname)
 	return fd;
 }
 
+/* Does this event device have the buttons and sticks of a gamepad? Asks sysfs: opening the device and
+ * closing it again makes the kernel start and stop reading the adapter, which can upset it while a
+ * controller connects. */
+static int looks_like_gamepad(const char *evname)
+{
+	static const struct { const char *file; int bits[2]; } want[] = {
+		{ "key", { BTN_GAMEPAD, BTN_GAMEPAD } }, { "abs", { ABS_X, ABS_Y } } };
+	char dir[96], b[512], *w;
+	int i, j, k, n;
+
+	snprintf(dir, sizeof dir, "/sys/class/input/%.31s/device/capabilities", evname);
+	for (i = 0; i < 2; i++) {
+		unsigned long word[64] = { 0 };         /* the highest comes first */
+		if (sysread(dir, want[i].file, b, sizeof b))
+			return 0;
+		for (n = 0, w = strtok(b, " \n"); w && n < 64; w = strtok(NULL, " \n"))
+			word[n++] = strtoul(w, NULL, 16);
+		for (j = 0; j < 2; j++) {
+			k = n - 1 - want[i].bits[j] / (int)(8 * sizeof *word);
+			if (k < 0 || !(word[k] >> want[i].bits[j] % (8 * sizeof *word) & 1))
+				return 0;
+		}
+	}
+	return 1;
+}
+
 /* Is this event device a gamepad? Opens it; returns the fd or -1. */
 static int open_gamepad(const char *evname)
 {
@@ -1641,6 +1667,8 @@ static int open_gamepad(const char *evname)
 	char node[64], sys[96];
 	int fd;
 
+	if (!looks_like_gamepad(evname))
+		return -1;
 	snprintf(node, sizeof node, "/dev/input/%.31s", evname);
 	snprintf(sys, sizeof sys, "/sys/class/input/%.31s", evname);
 	if ((fd = open_node(node, sysdev(sys), "event", O_RDWR | O_NONBLOCK)) < 0)
@@ -1784,6 +1812,38 @@ static int port_active(const char *port)
 	return 0;
 }
 
+/* The USB ports in use by the running driver, for its "status" and "probe" commands. */
+#define PORTS_FILE "/tmp/8bitdo-driver.ports"
+
+static void ports_note(void)
+{
+	FILE *f = fopen(PORTS_FILE ".new", "w");
+	struct pad *p;
+
+	if (!f)
+		return;
+	for (p = pads; p < pads + MAX_PADS; p++)
+		if (p->usb >= 0 || p->evdev >= 0)
+			fprintf(f, "%s\n", p->port);
+	if (!fclose(f))
+		rename(PORTS_FILE ".new", PORTS_FILE);
+}
+
+static int in_use(const struct usbdev *u)
+{
+	FILE *f = fopen(PORTS_FILE, "r");
+	char line[40];
+	int found = 0;
+
+	while (f && !found && fgets(line, sizeof line, f)) {
+		line[strcspn(line, "\n")] = 0;
+		found = !strcmp(line, u->port);
+	}
+	if (f)
+		fclose(f);
+	return found;
+}
+
 static void detach(struct pad *p)
 {
 	if (p->usb < 0 && p->evdev < 0)
@@ -1809,6 +1869,7 @@ static void detach(struct pad *p)
 		close(p->raw);
 	}
 	p->evdev = p->raw = -1;
+	ports_note();
 	p->raw_bits = p->raw_rumble = 0;
 	memset(p->state, 0, sizeof p->state);
 	p->mapped = 0;
@@ -1851,6 +1912,7 @@ static void attach(const struct usbdev *u, int evfd, const char *evname)
 			pad_destroy(p);
 		return;
 	}
+	ports_note();
 	p->expires = 0;
 	p->home_down = 0;
 	p->home_since = 0;
@@ -1955,48 +2017,108 @@ static int idle_in_use(const struct usbdev *u, const char *evname)
 	return tab[i].used;
 }
 
-/* Does the running driver use this "idle" adapter after all? */
-static int idle_grabbed(const struct usbdev *u)
+static int has_gamepad(const struct usbdev *u)
 {
 	struct dirent **ents;
 	struct usbdev e;
-	int n = scandir("/sys/class/input", &ents, is_event, versionsort), i, fd, found = 0;
+	int n = scandir("/sys/class/input", &ents, is_event, versionsort), i, found = 0;
 
-	for (i = 0; i < n; free(ents[i++])) {
-		if (found || event_usbdev(ents[i]->d_name, &e) || e.bus != u->bus || e.dev != u->dev ||
-		    (fd = open_gamepad(ents[i]->d_name)) < 0)
-			continue;
-		found = ioctl(fd, EVIOCGRAB, 1) && errno == EBUSY;
-		close(fd);
-	}
+	for (i = 0; i < n; free(ents[i++]))
+		found = found || (!event_usbdev(ents[i]->d_name, &e) && e.bus == u->bus && e.dev == u->dev &&
+				  looks_like_gamepad(ents[i]->d_name));
 	if (n >= 0)
 		free(ents);
 	return found;
 }
 
-/* Is there no controller behind this adapter? Some are named "IDLE" then, others turn into a HID
- * device that is no gamepad (2dc8:6013). */
+/* What an adapter is up to. "idle": no controller is connected to it. Some are named "IDLE" then, others
+ * turn into a HID device that is no gamepad (2dc8:6013). "connecting": it has a controller, but the
+ * kernel has not made a gamepad of it. */
+static const char *adapter_state(const struct usbdev *u)
+{
+	if (is_idle(u))
+		return in_use(u) ? "dinput" : "idle";
+	if (u->ifnum >= 0)
+		return "xinput";
+	if (!u->hid)
+		return "unsupported";
+	return has_gamepad(u) ? "dinput" : raw_support(u->pid) ? "connecting" : "idle";
+}
+
 static int is_waiting(const struct usbdev *u)
 {
-	struct dirent **ents;
-	struct usbdev e;
-	int n, i, fd, found = 0;
+	return !strcmp(adapter_state(u), "idle");
+}
 
-	if (is_idle(u))
-		return !idle_grabbed(u);
-	if (u->ifnum >= 0 || !u->hid)
-		return 0;
-	n = scandir("/sys/class/input", &ents, is_event, versionsort);
-	for (i = 0; i < n; free(ents[i++])) {
-		if (found || event_usbdev(ents[i]->d_name, &e) || e.bus != u->bus || e.dev != u->dev ||
-		    (fd = open_gamepad(ents[i]->d_name)) < 0)
-			continue;
-		close(fd);
-		found = 1;
+/* Log what becomes of the adapters. */
+static void adapter_log(const struct usbdev *u)
+{
+	static struct { char port[32]; int pid; const char *state; } tab[8];
+	static int next;
+	const char *state = adapter_state(u);
+	int i;
+
+	for (i = 0; i < 8; i++)
+		if (!strcmp(tab[i].port, u->port))
+			break;
+	if (i < 8 && tab[i].pid == (int)u->pid && !strcmp(tab[i].state, state))
+		return;
+	if (i == 8)
+		i = next++ % 8;
+	snprintf(tab[i].port, sizeof tab[i].port, "%s", u->port);
+	tab[i].pid = u->pid;
+	tab[i].state = state;
+	logmsg("adapter on USB %s: %04x:%04x, %s", u->port, u->vid, u->pid, state);
+}
+
+/* The kernel can fail to set up an adapter's HID interface when it is busy with its controller. Then
+ * nothing would ever come of it, so have it try again. */
+#define REPAIR_AFTER_MS 2500
+#define REPAIR_TRIES 5
+static void repair(const struct usbdev *u)
+{
+	static struct { int bus, dev, tries; int64_t next; } tab[8];
+	static int next;
+	char path[PATH_MAX], node[64];
+	int64_t now = now_ms();
+	int i, n, fd, bound, done = 0;
+
+	if (u->ifnum >= 0 || !u->hid || is_idle(u) || has_gamepad(u))
+		return;
+	for (i = 0; i < 8; i++)
+		if (tab[i].bus == u->bus && tab[i].dev == u->dev)
+			break;
+	if (i == 8) {
+		i = next++ % 8;
+		tab[i].bus = u->bus;
+		tab[i].dev = u->dev;
+		tab[i].tries = 0;
+		tab[i].next = now + REPAIR_AFTER_MS;
 	}
-	if (n >= 0)
-		free(ents);
-	return !found;
+	if (tab[i].tries >= REPAIR_TRIES || now < tab[i].next)
+		return;
+	snprintf(node, sizeof node, "/dev/bus/usb/%03d/%03d", u->bus, u->dev);
+	if ((fd = open_node(node, sysdev(u->path), "usb", O_RDWR)) < 0)
+		return;
+	for (n = 0; n < 8; n++) {
+		snprintf(path, sizeof path, "%.3000s/%s:1.%d", u->path, u->port, n);
+		if (sysnum(path, "bInterfaceClass", 16) != 3)
+			continue;
+		strcat(path, "/driver");
+		bound = !access(path, F_OK);
+		if (bound && !raw_support(u->pid))
+			continue;               /* as it should be without a controller */
+		if (bound)
+			driver_ioctl(fd, n, USBDEVFS_DISCONNECT);
+		driver_ioctl(fd, n, USBDEVFS_CONNECT);
+		done = 1;
+	}
+	close(fd);
+	tab[i].next = now + REPAIR_AFTER_MS;
+	tab[i].tries++;
+	if (done)
+		logmsg("adapter on USB %s: set up again by the kernel, %s", u->port,
+		       has_gamepad(u) ? "now it is a gamepad" : "still no gamepad");
 }
 
 /* Replace a virtual pad by one that looks different. The TV loses what it has not read yet when a pad
@@ -2046,6 +2168,11 @@ static void scan(void)
 	n = scandir("/sys/bus/usb/devices", &ents, is_usb_dir, versionsort);
 	for (i = 0; i < n; free(ents[i++])) {
 		snprintf(path, sizeof path, "/sys/bus/usb/devices/%s", ents[i]->d_name);
+		if (!read_usbdev(path, &u) && is_ours(&u)) {
+			adapter_log(&u);
+			if (opt_dinput && !port_active(u.port))
+				repair(&u);
+		}
 		if (!read_usbdev(path, &u) && is_ours(&u) && !port_active(u.port) && is_waiting(&u)) {
 			idle_before(u.port, 1);
 			if (n_waiting < 8)
@@ -2479,6 +2606,7 @@ static int run(void)
 	for (i = 0; i < MAX_PADS; i++) {
 		pads[i].player = i + 1;
 		pads[i].ufd = pads[i].usb = pads[i].evdev = pads[i].raw = -1;
+	ports_note();
 	}
 	signal(SIGTERM, on_signal);
 	signal(SIGINT, on_signal);
@@ -2668,7 +2796,7 @@ static int probe(void)
 			continue;
 		if (is_ours(&u)) {
 			found = 1;
-			if (is_idle(&u) && idle_grabbed(&u))
+			if (is_idle(&u) && in_use(&u))
 				verdict = "8BitDo adapter in HID (D-input) mode: in use by the driver", usable = 1;
 			else if (is_idle(&u))
 				verdict = "8BitDo adapter, IDLE: no controller connected to it";
@@ -2746,8 +2874,7 @@ static int status(void)
 		json_str(u.port);
 		printf(",\"id\":\"%04x:%04x\",\"product\":", u.vid, u.pid);
 		json_str(u.product);
-		printf(",\"state\":\"%s\"}", is_waiting(&u) ? "idle" : u.ifnum >= 0 ? "xinput" :
-		       u.hid ? "dinput" : "unsupported");
+		printf(",\"state\":\"%s\"}", adapter_state(&u));
 	}
 	if (n >= 0)
 		free(ents);

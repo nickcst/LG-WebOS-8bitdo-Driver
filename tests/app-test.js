@@ -273,6 +273,8 @@ const check = (ok, what) => { console.log((ok ? 'ok    ' : 'FAIL  ') + what); if
   await shot('mode-on');
   await page.keyboard.press('Escape');
   check(await page.locator('.box h2', { hasText: '2. Hold B' }).isVisible(), 'the held B does not cancel');
+  tv.state = 'connecting';
+  check(await waitText('.row em', 'Connecting'), 'a controller that is being connected is not off');
   tv.state = 'xinput';
   check(await waitText('.box h2', 'started in X-input'), 'tells when it did not work');
   await shot('mode-wrong'); await key('Enter');

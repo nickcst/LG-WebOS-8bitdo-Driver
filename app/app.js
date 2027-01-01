@@ -138,7 +138,8 @@
     if (!info.driver.running) status('warn', 'The driver is stopped');
     else if (ready) status('good', 'Controller connected');
     else if (!a.length) status('warn', 'Plug the adapter into the TV');
-    else if (a[0].state === 'idle') status('warn', 'Turn the controller on');
+    else if (a.some(function (x) { return x.state === 'connecting'; })) status('warn', 'Connecting the controller');
+    else if (a.some(function (x) { return x.state === 'idle'; })) status('warn', 'Turn the controller on');
     else status('warn', 'Switch the controller to X-input mode');
   }
 
@@ -333,7 +334,11 @@
         'The mode is chosen while the controller is turned on; these steps show you how.'), list);
     }), value = el('em');
     it.el.insertBefore(value, it.el.lastElementChild);
-    it.draw = function () { value.textContent = MODES[adapterMode()] || 'Off'; };
+    it.draw = function () {
+      var a = info && info.driver ? info.driver.adapters : [];
+      value.textContent = MODES[adapterMode()] || (!a.length ? 'No adapter' :
+        a.some(function (x) { return x.state === 'connecting'; }) ? 'Connecting' : 'Off');
+    };
     it.draw();
     return it;
   }
@@ -377,6 +382,7 @@
     return Object.keys(a).filter(function (p) { return modes ? a[p] !== b[p] : !b[p]; })[0];
   }
 
+  var STUCK_MS = 20000;
   var HOLD_HOME = 'Hold its Home button for about 3 seconds, until its lights go out. ';
 
   function switchOff(to) {
@@ -393,7 +399,7 @@
   }
 
   function switchOn(to, others) {       // others: controllers that were on already
-    var d = to === 'dinput' ?
+    var start = Date.now(), d = to === 'dinput' ?
       openDialog('2. Hold B and press Home', 'Take the controller off its charging dock first. Keep holding B until this page changes.') :
       openDialog('2. Press Home', 'Turn the controller on with Home alone, without holding another button.');
     buttons(d, [['Cancel', closeDialog]]);
@@ -401,6 +407,9 @@
     follow(d, function (on) {
       var port = missing(on, others, true);
       if (port) switched(to, on[port]);
+      else if (Date.now() - start > STUCK_MS) d.box.querySelector('p').textContent = 'The adapter does not see the controller. ' +
+        'If its lights are on, hold Home until they go out. Unplug the adapter, plug it in again, then ' +
+        (to === 'dinput' ? 'hold B and press Home.' : 'press Home.');
       others = on;
     });
   }
