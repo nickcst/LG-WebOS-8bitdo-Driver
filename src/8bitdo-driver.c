@@ -90,6 +90,7 @@ static int opt_usb_wake;        /* the adapter may end the TV's sleep */
 static int opt_deadzone;        /* percent of the stick's travel */
 static struct { unsigned vid, pid; } extra_ids[MAX_EXTRA_IDS];
 static int n_extra_ids;
+static volatile sig_atomic_t resting;  /* SIGUSR1: turn the controllers off */
 static volatile sig_atomic_t stopping, reloading;
 
 /* ------------------------------------------------------------------ helpers */
@@ -117,6 +118,40 @@ __attribute__((format(printf, 1, 2))) static void logmsg(const char *fmt, ...)
 	va_end(ap);
 	strftime(ts, sizeof ts, "%F %T", gmtime_r(&t, &tm));
 	dprintf(2, "%s %s\n", ts, line);
+}
+
+/* A few lines that outlive a loss of power, next to the options file: /tmp does not. */
+#define HISTORY_MAX 8192
+static int beside_options(const char *name, char *path, size_t len)
+{
+	const char *o = getenv("OPTIONS_FILE"), *slash = o ? strrchr(o, '/') : NULL;
+
+	return slash && snprintf(path, len, "%.*s/%s", (int)(slash - o), o, name) < (int)len;
+}
+
+__attribute__((format(printf, 1, 2))) static void history(const char *fmt, ...)
+{
+	char path[256], line[256], old[HISTORY_MAX], ts[32];
+	time_t t = time(NULL);
+	struct tm tm;
+	struct stat st;
+	va_list ap;
+	int fd, n = 0;
+
+	va_start(ap, fmt);
+	vsnprintf(line, sizeof line, fmt, ap);
+	va_end(ap);
+	logmsg("%s", line);
+	if (!beside_options("history", path, sizeof path) ||
+	    (fd = open(path, O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC, 0644)) < 0)
+		return;
+	if (!fstat(fd, &st) && st.st_size > HISTORY_MAX) {      /* keep the newer half */
+		n = pread(fd, old, sizeof old, st.st_size - HISTORY_MAX / 2);
+		if (ftruncate(fd, 0) || (n > 0 && write(fd, old, n) < 0)) { }
+	}
+	strftime(ts, sizeof ts, "%F %T", gmtime_r(&t, &tm));
+	dprintf(fd, "%s %s\n", ts, line);
+	close(fd);
 }
 
 static const char *hex(const uint8_t *d, int n)
@@ -411,6 +446,8 @@ struct xfer {
 };
 
 struct pad {
+	int64_t rest;           /* being turned off until then; 0 = no */
+	int rest_all;           /* all interfaces were taken from the kernel for that */
 	int player;
 	int ufd;                /* uinput, -1 if this slot is empty */
 	char port[32];
@@ -1208,6 +1245,8 @@ static void xinput_reap(struct pad *p)
 		struct xfer *x = u->usercontext;
 
 		x->busy = 0;
+		if (p->rest && u->status != -ENODEV && u->status != -ESHUTDOWN)
+			continue;
 		if (u->status == -ENODEV || u->status == -ESHUTDOWN) {
 			p->dead = 1;
 			return;
@@ -1274,6 +1313,14 @@ static void xinput_timers(struct pad *p, int64_t now)
 	int64_t wait, since;
 	int i;
 
+	if (p->rest) {
+		if (now >= p->rest) {
+			logmsg("player %d: the controller did not turn off, using it again", p->player);
+			p->dead = 1;
+		}
+		return;
+	}
+
 	if (p->out.busy && !p->out.cancelled && now - p->out.started > OUT_TIMEOUT_MS) {
 		ioctl(p->usb, USBDEVFS_DISCARDURB, &p->out.urb);
 		p->out.cancelled = 1;   /* it still has to be reaped */
@@ -1324,8 +1371,6 @@ static int xinput_attach(struct pad *p, const struct usbdev *u)
 		p->usb = -1;
 		return -1;
 	}
-	p->bus = u->bus;
-	p->dev = u->dev;
 	p->ifnum = u->ifnum;
 	p->ep_in = u->ep_in;
 	p->ep_out = u->ep_out;
@@ -1352,8 +1397,64 @@ static void xinput_detach(struct pad *p)
 	}
 	ioctl(p->usb, USBDEVFS_RELEASEINTERFACE, &ifnum);       /* also cancels transfers */
 	driver_ioctl(p->usb, ifnum, USBDEVFS_CONNECT);          /* give it back to xpad */
+	for (ifnum = 0; p->rest_all && ifnum < 8; ifnum++) {
+		unsigned n = ifnum;
+		ioctl(p->usb, USBDEVFS_RELEASEINTERFACE, &n);
+		driver_ioctl(p->usb, ifnum, USBDEVFS_CONNECT);
+	}
+	p->rest = p->rest_all = 0;
 	close(p->usb);
 	p->usb = -1;
+}
+
+/* Turn the controller off. There is no command for that, but when nobody reads the adapter's input
+ * any more, controllers drop the connection and turn off. So keep the adapter, for the kernel would
+ * read on, and do nothing with it until it reports the controller gone or REST_MS are over. */
+#define REST_MS 25000
+static void rest(struct pad *p)
+{
+	char node[64], dir[64];
+	unsigned n;
+	int i;
+
+	if (p->rest || p->dead || (p->usb < 0 && p->evdev < 0))
+		return;
+	logmsg("player %d: turning the controller off", p->player);
+	if (p->evdev >= 0) {
+		snprintf(node, sizeof node, "/dev/bus/usb/%03d/%03d", p->bus, p->dev);
+		snprintf(dir, sizeof dir, "/sys/bus/usb/devices/%.31s", p->port);
+		if ((i = open_node(node, sysdev(dir), "usb", O_RDWR)) < 0) {
+			logmsg("player %d: cannot open %s: %s", p->player, node, strerror(errno));
+			return;
+		}
+		if (p->raw >= 0)
+			close(p->raw);
+		close(p->evdev);
+		p->evdev = p->raw = -1;
+		p->usb = i;
+		memset(p->in, 0, sizeof p->in);
+		memset(&p->out, 0, sizeof p->out);
+		p->in_retry = 0;
+		p->ifnum = 0;
+		p->rest_all = 1;
+		for (n = 0; n < 8; n++) {
+			unsigned ifnum = n;
+			driver_ioctl(p->usb, n, USBDEVFS_DISCONNECT);
+			ioctl(p->usb, USBDEVFS_CLAIMINTERFACE, &ifnum);
+		}
+	}
+	p->rest = now_ms() + REST_MS;
+	for (i = 0; i < N_IN; i++)
+		if (p->in[i].busy)
+			ioctl(p->usb, USBDEVFS_DISCARDURB, &p->in[i].urb);
+	p->step = -1;
+	p->motor[0] = p->motor[1] = 0;
+	p->home_down = 0;
+	p->home_since = 0;              /* this leaves the TV on */
+	memset(p->state, 0, sizeof p->state);
+	p->mapped = 0;
+	p->guide_held = p->guide_sent = 0;
+	pad_flush(p);
 }
 
 /* ------------------------------------------------------------------ D-input */
@@ -1745,6 +1846,8 @@ static void attach(const struct usbdev *u, int evfd, const char *evname)
 			pad_destroy(p);
 		return;
 	}
+	p->bus = u->bus;
+	p->dev = u->dev;
 	p->expires = 0;
 	p->home_down = 0;
 	p->home_since = 0;
@@ -1929,6 +2032,8 @@ static void on_signal(int sig)
 {
 	if (sig == SIGHUP)
 		reloading = 1;
+	else if (sig == SIGUSR1)
+		resting = 1;
 	else
 		stopping = 1;
 }
@@ -2014,7 +2119,10 @@ static int power_line(const char *s)
 	if (!strcmp(tv_state, "Active"))
 		power_on_check_at = 0;          /* it is on, whatever comes next */
 	if (strcmp(was, tv_state) && tv_state[0]) {
-		logmsg("the TV's power state is %s", tv_state);
+		if (strcmp(tv_state, "ScreenSaver") && strcmp(was, "ScreenSaver"))
+			history("the TV's power state is %s", tv_state);
+		else
+			logmsg("the TV's power state is %s", tv_state);
 		if (was[0] && !strcmp(tv_state, "Active"))
 			watch_again = 1;
 	}
@@ -2028,7 +2136,7 @@ static struct watch {
 	pid_t pid;
 	int64_t retry;
 	size_t len;
-	int complained;
+	int complained, tries;
 	char buf[4096];
 } watches[] = {
 	{ .call = "com.webos.service.ime/registerRemoteKeyboard", .args = "{\"subscribe\":true}",
@@ -2067,7 +2175,7 @@ static void watch_stop(struct watch *w)
  * ends together with the driver. */
 static void watch_start(struct watch *w)
 {
-	w->retry = now_ms() + 30000;
+	w->retry = now_ms() + (w->tries++ < 30 ? 3000 : 30000);        /* often while the TV starts */
 	w->pid = forkpty(&w->fd, NULL, NULL, NULL);
 	if (w->pid < 0) {
 		if (!w->complained++)
@@ -2146,7 +2254,7 @@ static void power_timers(int64_t now)
 		int slept = (gap - asleep) / 1000;
 		char irq[16] = "unknown";
 		sysread("/sys/power", "pm_wakeup_irq", irq, sizeof irq);
-		logmsg("the TV was suspended for %d s, the adapter %s wake it, woken by interrupt %s", slept,
+		history("the TV was suspended for %d s, the adapter %s wake it, woken by interrupt %s", slept,
 		       n_wakers ? "could" : "could not", irq);
 		luna("com.webos.service.tvpower/power/getPowerOnReason", "{}");
 		resumed_at = now;
@@ -2172,7 +2280,7 @@ static void power_timers(int64_t now)
 	}
 	if (power_on_at && now >= power_on_at) {
 		power_on_at = 0;
-		logmsg("controller turned on, TV is %s%s", tv_state[0] ? tv_state : "in an unknown state",
+		history("controller turned on, TV is %s%s", tv_state[0] ? tv_state : "in an unknown state",
 		       tv_changing ? " (changing)" : "");
 		if (tv_changing && now < power_on_until) {
 			power_on_at = now + 1000;       /* on its way to standby, or on already? */
@@ -2213,6 +2321,49 @@ static void power_timers(int64_t now)
 	}
 }
 
+/* While the TV is in standby, note now and then for how long, to know afterwards when it lost power. */
+#define STANDBY_NOTE_MS 600000
+static void standby_note(int64_t now)
+{
+	static int64_t since, next;
+	char path[256];
+	int fd;
+
+	if (!tv_standby()) {
+		if (since && beside_options("standby", path, sizeof path))
+			unlink(path);
+		since = 0;
+		return;
+	}
+	if (!since)
+		since = now, next = now;
+	if (now < next || !beside_options("standby", path, sizeof path))
+		return;
+	next = now + STANDBY_NOTE_MS;
+	if ((fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644)) < 0)
+		return;
+	dprintf(fd, "%d\n", (int)((now - since) / 60000));
+	close(fd);
+}
+
+static void note_start(void)
+{
+	char path[256], b[16] = "";
+	struct timespec t;
+	int fd;
+
+	clock_gettime(CLOCK_BOOTTIME, &t);
+	history("8bitdo-driver %s started, %ld s after the TV", VERSION, (long)t.tv_sec);
+	if (!beside_options("standby", path, sizeof path) || (fd = open(path, O_RDONLY | O_CLOEXEC)) < 0)
+		return;
+	if (read(fd, b, sizeof b - 1) < 0) { }
+	close(fd);
+	unlink(path);
+	if (t.tv_sec < 600)
+		history("the TV had lost its power or restarted after %d to %d minutes of standby", atoi(b),
+			atoi(b) + STANDBY_NOTE_MS / 60000);
+}
+
 static int run(void)
 {
 	int lock, uev, i;
@@ -2234,10 +2385,11 @@ static int run(void)
 	signal(SIGTERM, on_signal);
 	signal(SIGINT, on_signal);
 	signal(SIGHUP, on_signal);
+	signal(SIGUSR1, on_signal);
 	signal(SIGPIPE, SIG_IGN);
 	signal(SIGCHLD, SIG_IGN);       /* reap open_app() children automatically */
 	uev = open_uevents();
-	logmsg("8bitdo-driver %s started", VERSION);
+	note_start();
 
 	while (!stopping) {
 		struct pollfd pfd[1 + N_WATCHES + 3 * MAX_PADS];
@@ -2248,6 +2400,11 @@ static int run(void)
 			reloading = 0;
 			reload();
 			next_scan = 0;
+		}
+		if (resting) {
+			resting = 0;
+			for (i = 0; i < MAX_PADS; i++)
+				rest(&pads[i]);
 		}
 		if (now >= next_scan) {
 			scan();
@@ -2262,6 +2419,7 @@ static int run(void)
 			pfd[1 + 3 * MAX_PADS + i] = (struct pollfd){ .fd = w->fd, .events = POLLIN };
 		}
 		power_timers(now);
+		standby_note(now);
 		if (power_off_at)
 			timeout = 50;
 		if (watch_again) {
