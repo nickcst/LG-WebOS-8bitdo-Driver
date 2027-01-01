@@ -87,8 +87,12 @@ static const uint8_t hid_u2[] = {
 	0x06, 0x00, 0xff, 0x85, 0x05, 0x09, 0x01, 0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08, 0x95, 0x04, 0x91, 0x02,
 	0xc0,
 };
+/* what an Ultimate 2 adapter is without a controller: HID, but no gamepad */
+static const uint8_t hid_wait[] = { 0x06, 0xa0, 0xff, 0x09, 0x01, 0xa1, 0x01, 0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08,
+	0x95, 0x40, 0x09, 0x02, 0x81, 0x02, 0x95, 0x40, 0x09, 0x03, 0x91, 0x02, 0xc0 };
 static const struct { const uint8_t *d; int len; } hids[] = {
-	{ 0 }, { hid_desc, sizeof hid_desc }, { hid_2c, sizeof hid_2c }, { hid_u2, sizeof hid_u2 } };
+	{ 0 }, { hid_desc, sizeof hid_desc }, { hid_2c, sizeof hid_2c }, { hid_u2, sizeof hid_u2 },
+	{ hid_wait, sizeof hid_wait } };
 
 static int rd(int fd, void *b, size_t n)
 {
@@ -544,11 +548,12 @@ static void test_tv(const char *bin)
 	ms(7000);
 	CHECK(!luna_calls("powerOff"), "a controller that goes idle leaves the TV on");
 	CHECK(file_has(waker, "enabled") && file_has(root, "enabled"), "the waiting adapter may wake the TV");
-	struct emu *e2 = plug(1, 0x2dc8, 0x301c, "IDLE", 1, 0x81, 0);
+	struct emu *e2 = plug(1, 0x2dc8, 0x6013, "8BitDo Ultimate 2 Wireless Controller for PC", 4, 0x81, 0);
 	char waker2[128];
 	snprintf(waker2, sizeof waker2, "%s", waker);
 	strstr(waker2, "-4/")[1] = '2';
-	CHECK(WAIT(file_has(waker2, "enabled"), 5000) && file_has(waker, "enabled"), "and so may a second one");
+	CHECK(WAIT(file_has(waker2, "enabled"), 5000) && file_has(waker, "enabled"), "and so may one that is not named IDLE");
+	CHECK(!strstr(output(bin, "status"), "\"dinput\""), "which is not taken for a D-input controller");
 
 	/* turned on while the TV is in standby */
 	tv_power("Active Standby");
@@ -1212,8 +1217,9 @@ int main(int argc, char **argv)
 	close(fd);
 	a->led = 99;
 	CHECK(OPTIONS("-v --pad ds4\n"), "controller type changed");
-	ms(500);
-	CHECK(npads() == 1 && a->led == 99, "the pad is replaced, the adapter stays attached");
+	CHECK(WAIT(npads() == 0, 1000), "the old pad goes away first");
+	report(a, press, 20);
+	CHECK(WAIT(npads() == 1, 4000) && a->led == 99, "then it is replaced, the adapter stays attached");
 	fd = open_pad(0);
 	CHECK(looks_like(fd, "Sony Interactive Entertainment Wireless Controller", 0x09cc, 255), "as the new type");
 	report(a, press, 20);

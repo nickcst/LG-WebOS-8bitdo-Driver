@@ -126,6 +126,7 @@
     $('status').lastElementChild.textContent = text;
   }
 
+  var hiddenAt = 0;
   var MODES = { xinput: 'X-input', dinput: 'D-input' }, modeRow;
 
   function showStatus() {
@@ -337,61 +338,91 @@
     return it;
   }
 
-  /* While dialog d is open, tell done(mode) the controller's mode, and keep its Home button from doing
-   * anything on the TV. Adapters change more than once, so only what stays counts. */
+  /* The USB ports with a connected controller, and its mode. */
+  function connected() {
+    var on = {};
+    (info && info.driver ? info.driver.adapters : []).forEach(function (a) {
+      if (a.state === 'xinput' || a.state === 'dinput') on[a.port] = a.state;
+    });
+    return on;
+  }
+
+  /* While dialog d is open, tell done() which controllers are connected, and keep their Home buttons
+   * from doing anything on the TV. Adapters change more than once, so only what stays counts. */
   function follow(d, done) {
     var timer, last;
+    d.stay = true;
     d.box.insertBefore(el('div', 'pulse'), d.box.lastElementChild);
     d.closed = function () { clearTimeout(timer); };
     (function poll() {
       driver('quiet', function (err, out) {
-        var mode;
+        var on, r = null, text;
         if (dialog !== d) return;
-        try { info = JSON.parse(out); mode = adapterMode(); } catch (e) { mode = last; }
-        showStatus();
-        if (mode === last) done(mode);
-        last = mode;
+        try { r = JSON.parse(out); } catch (e) { /* ask again */ }
+        if (r && r.driver) {
+          info = r;
+          showStatus();
+          on = connected();
+          text = JSON.stringify(on);
+          if (text === last) done(on);
+          last = text;
+        }
         if (dialog === d) timer = setTimeout(poll, 700);
       });
     })();
   }
 
+  /* One of the ports in a that is not in b, or, with modes, that has another mode there. */
+  function missing(a, b, modes) {
+    return Object.keys(a).filter(function (p) { return modes ? a[p] !== b[p] : !b[p]; })[0];
+  }
+
   var HOLD_HOME = 'Hold its Home button for about 3 seconds, until its lights go out. ';
 
   function switchOff(to) {
-    var d;
-    if (!adapterMode()) { switchOn(to); return; }
-    d = openDialog('1. Turn the controller off', HOLD_HOME + 'The TV stays on.');
-    buttons(d, [['Cancel', closeDialog]]);
-    follow(d, function (mode) { if (!mode) switchOn(to); });
+    var d, before = connected();
+    if (!adapterMode()) { switchOn(to, {}); return; }
+    d = openDialog('1. Turn the controller off', HOLD_HOME + 'The TV stays on. ' +
+      'If this page does not change then, choose Next with the remote control.');
+    buttons(d, [['Cancel', closeDialog], ['Next', function () { switchOn(to, connected()); }]]);
+    follow(d, function (on) {
+      var port = missing(on, before, true);
+      if (port) switched(to, on[port]);         // already on again
+      else if (missing(before, on)) switchOn(to, on);
+    });
   }
 
-  function switchOn(to) {
+  function switchOn(to, others) {       // others: controllers that were on already
     var d = to === 'dinput' ?
       openDialog('2. Hold B and press Home', 'Take the controller off its charging dock first. Keep holding B until this page changes.') :
       openDialog('2. Press Home', 'Turn the controller on with Home alone, without holding another button.');
     buttons(d, [['Cancel', closeDialog]]);
     d.back = function () {};            // B is held on purpose
-    follow(d, function (mode) {
-      var ok = mode === to, e;
-      if (!mode) return;
+    follow(d, function (on) {
+      var port = missing(on, others, true);
+      if (port) switched(to, on[port]);
+      others = on;
+    });
+  }
+
+  function switched(to, mode) {
+    var ok = mode === to,
       e = openDialog(ok ? 'Done: ' + MODES[to] + ' mode' : 'The controller started in ' + MODES[mode] + ' mode',
         ok ? to === 'dinput' ? 'If it starts in X-input mode the next time you turn it on, do this again.' : '' :
           to === 'dinput' ? 'Press and hold B first, then press Home, and keep holding B. If it never works, the controller and its ' +
           'adapter may need an update from 8BitDo.' : 'Try again. Some controllers want you to hold X while you press Home.');
-      buttons(e, ok ? [['Close', closeDialog, true]] : [['Try again', function () { switchOff(to); }, true], ['Close', closeDialog]]);
-      e.back = function () {};
-      setTimeout(function () { e.back = closeDialog; }, 2500);
-    });
+    buttons(e, ok ? [['Close', closeDialog, true]] : [['Try again', function () { switchOff(to); }, true], ['Close', closeDialog]]);
+    e.back = function () {};
+    setTimeout(function () { e.back = closeDialog; }, 2500);
   }
 
   function offHelp() {
-    var d;
+    var d, before = connected();
     if (!adapterMode()) { toast('The controller is off'); return; }
     d = openDialog('Turn the controller off', HOLD_HOME + 'The TV stays on as long as this page is open. ' +
       'If you do not use the controller, it turns itself off after a while, usually 15 minutes.');
     buttons(d, [['Close', closeDialog, true]]);
-    follow(d, function (mode) { if (!mode) { closeDialog(); toast('The controller is off'); } });
+    follow(d, function (on) { if (missing(before, on)) { closeDialog(); toast('The controller is off'); } });
   }
 
   /* The name of a button on the emulated controller. */
@@ -957,13 +988,17 @@
    * and Home needs those keys. So do not stay in the background: end, once nothing is under way. */
   function leave() {
     if (!document.hidden) return;
+    if (dialog && dialog.stay && Date.now() - hiddenAt < 20000) {     // the TV's own message about the controller?
+      setTimeout(leave, 1000);
+      return;
+    }
     if (saveTimer) { clearTimeout(saveTimer); commit(); }
     if (saving || busy) { setTimeout(leave, 300); return; }
     window.close();
   }
 
   document.addEventListener('visibilitychange', function () {
-    if (document.hidden) { cancelAnimationFrame(frameId); leave(); return; }
+    if (document.hidden) { hiddenAt = Date.now(); cancelAnimationFrame(frameId); leave(); return; }
     refresh();
     animate();
   });

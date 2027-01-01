@@ -53,7 +53,7 @@ const check = (ok, what) => { console.log((ok ? 'ok    ' : 'FAIL  ') + what); if
     if (/8bitdo-start quiet/.test(command)) tv.quiet = true;
     if (/8bitdo-start (status|quiet)/.test(command) && /"driver"/.test(r.stdout)) {
       const s = JSON.parse(r.stdout);           // throws if the real output is not JSON
-      Object.assign(s.driver, { running: true, adapters: [{ port: '1-1', id: '2dc8:310a', product: 'x', state: tv.state }] });
+      Object.assign(s.driver, { running: true, adapters: [{ port: '1-1', id: '2dc8:310a', product: 'x', state: tv.state }].concat(tv.second || []) });
       if (tv.version) s.driver.version = tv.version;
       r.stdout = JSON.stringify(s);
     }
@@ -266,9 +266,13 @@ const check = (ok, what) => { console.log((ok ? 'ok    ' : 'FAIL  ') + what); if
   tv.state = 'xinput';
   check(await waitText('.box h2', 'started in X-input'), 'tells when it did not work');
   await shot('mode-wrong'); await key('Enter');
-  await waitText('.box h2', '1. Turn'); tv.state = 'idle';
+  tv.second = [{ port: '4-1', id: '2dc8:310b', product: 'y', state: 'xinput' }];       // somebody else's
+  await key('Enter'); await row('Controller mode'); await page.waitForTimeout(4500);
+  await key('Enter', 'Enter');
+  await waitText('.box h2', '1. Turn'); await page.waitForTimeout(1500); tv.state = 'idle';
   await waitText('.box h2', '2. Hold B'); tv.state = 'dinput';
-  check(await waitText('.box h2', 'Done: D-input'), 'and when it did');
+  check(await waitText('.box h2', 'Done: D-input'), 'and when it did, with a second controller');
+  tv.second = null;
   await key('Enter');
   check(await waitText('.focus em', 'D-input'), 'shows the new mode');
   await row('Turn the controller off'); await key('Enter');

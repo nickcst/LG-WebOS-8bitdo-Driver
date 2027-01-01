@@ -448,6 +448,7 @@ struct xfer {
 };
 
 struct pad {
+	int64_t create_at;      /* the virtual pad is being replaced; 0 = no */
 	int player;
 	int ufd;                /* uinput, -1 if this slot is empty */
 	char port[32];
@@ -575,6 +576,8 @@ static int pad_create(struct pad *p, const char *port, int rumble)
 	logmsg("player %d: virtual pad created%s", p->player, p->rumble_ok ? " (with rumble)" : "");
 	return 0;
 }
+
+#define REPLACE_MS 1500
 
 static void pad_destroy(struct pad *p)
 {
@@ -1103,6 +1106,8 @@ static void pad_flush(struct pad *p)
 		dead_zone(&out[A_RX], &out[A_RY]);
 	}
 	remote_update(p, out);
+	if (p->ufd < 0)                 /* being replaced; what is held then is sent afterwards */
+		return;
 	memset(ev, 0, sizeof ev);
 	for (i = 0; i < N_STATE; i++) {
 		int trigger = i == A_Z || i == A_RZ;
@@ -1707,7 +1712,7 @@ static struct pad *slot_for(const char *port)
 		if (p->ufd >= 0 && p->expires && !strcmp(p->port, port))
 			return p;       /* the adapter came back: same pad, same player */
 	for (p = pads; p < pads + MAX_PADS; p++)
-		if (p->ufd < 0)
+		if (p->ufd < 0 && p->usb < 0 && p->evdev < 0)
 			return p;
 	for (p = pads; p < pads + MAX_PADS; p++)
 		if (p->expires && (!spare || p->expires < spare->expires))
@@ -1741,6 +1746,7 @@ static void detach(struct pad *p)
 		power_off_at = now + 400;       /* unless it comes right back */
 	p->home_down = 0;
 	p->home_since = 0;
+	p->create_at = 0;
 	if (p->usb >= 0)
 		xinput_detach(p);
 	if (p->evdev >= 0)
@@ -1913,6 +1919,31 @@ static int idle_grabbed(const struct usbdev *u)
 	return found;
 }
 
+/* Is there no controller behind this adapter? Some are named "IDLE" then, others turn into a HID
+ * device that is no gamepad (2dc8:6013). */
+static int is_waiting(const struct usbdev *u)
+{
+	struct dirent **ents;
+	struct usbdev e;
+	int n, i, fd, found = 0;
+
+	if (is_idle(u))
+		return !idle_grabbed(u);
+	if (u->ifnum >= 0 || !u->hid)
+		return 0;
+	n = scandir("/sys/class/input", &ents, is_event, versionsort);
+	for (i = 0; i < n; free(ents[i++])) {
+		if (found || event_usbdev(ents[i]->d_name, &e) || e.bus != u->bus || e.dev != u->dev ||
+		    (fd = open_gamepad(ents[i]->d_name)) < 0)
+			continue;
+		close(fd);
+		found = 1;
+	}
+	if (n >= 0)
+		free(ents);
+	return !found;
+}
+
 static void scan(void)
 {
 	struct dirent **ents;
@@ -1924,7 +1955,7 @@ static void scan(void)
 	n = scandir("/sys/bus/usb/devices", &ents, is_usb_dir, versionsort);
 	for (i = 0; i < n; free(ents[i++])) {
 		snprintf(path, sizeof path, "/sys/bus/usb/devices/%s", ents[i]->d_name);
-		if (!read_usbdev(path, &u) && is_ours(&u) && is_idle(&u) && !port_active(u.port)) {
+		if (!read_usbdev(path, &u) && is_ours(&u) && !port_active(u.port) && is_waiting(&u)) {
 			idle_before(u.port, 1);
 			if (n_waiting < 8)
 				snprintf(waiting[n_waiting++], sizeof waiting[0], "%s", u.port);
@@ -2382,6 +2413,20 @@ static int run(void)
 				raw_motors(p, now);
 			if (p->dead)
 				detach(p), p->dead = 0;
+			if (p->create_at && now >= p->create_at) {
+				char port[sizeof p->port];
+				int state[N_STATE];
+				p->create_at = 0;
+				strcpy(port, p->port);
+				memcpy(state, p->state, sizeof state);
+				if (pad_create(p, port, (p->usb >= 0 || p->raw_rumble) && opt_rumble))
+					p->dead = 1;    /* attach it again */
+				memcpy(p->state, state, sizeof state);
+				if (!p->dead)
+					pad_flush(p);
+			}
+			if (p->create_at)
+				timeout = timeout < 100 ? timeout : 100;
 			if (p->ufd >= 0 && p->expires && now >= p->expires)
 				pad_destroy(p);
 			if (p->remote_sent & RC_REPEATS) {
@@ -2583,7 +2628,7 @@ static int status(void)
 		json_str(u.port);
 		printf(",\"id\":\"%04x:%04x\",\"product\":", u.vid, u.pid);
 		json_str(u.product);
-		printf(",\"state\":\"%s\"}", is_idle(&u) && !idle_grabbed(&u) ? "idle" : u.ifnum >= 0 ? "xinput" :
+		printf(",\"state\":\"%s\"}", is_waiting(&u) ? "idle" : u.ifnum >= 0 ? "xinput" :
 		       u.hid ? "dinput" : "unsupported");
 	}
 	if (n >= 0)
@@ -2962,17 +3007,20 @@ static void reload(void)
 		int64_t expires = p->expires;
 
 		p->mapped = 0;
-		if (p->ufd < 0)
+		if (p->ufd < 0)         /* also one that is just being replaced */
 			continue;
 		if (identity == was && !opt_rumble == !rumble) {
 			pad_flush(p);   /* what is held now gets its new meaning */
 			continue;
 		}
+		/* The TV may miss a pad that is replaced at once by one with the same device name, so
+		 * leave a gap. One whose controller is off needs no replacement. */
 		strcpy(port, p->port);
 		pad_destroy(p);
-		if (pad_create(p, port, (p->usb >= 0 || p->raw_rumble) && opt_rumble))
-			p->dead = 1;    /* attach it again */
-		p->expires = expires;
+		if (expires)
+			continue;
+		strcpy(p->port, port);
+		p->create_at = now_ms() + REPLACE_MS;
 	}
 	logmsg("options changed");
 }
