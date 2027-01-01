@@ -1,7 +1,6 @@
 #!/bin/sh
 # Control the installed driver:
 #   8bitdo-start start|stop|restart
-#   8bitdo-start off                 turn the controllers off
 #   8bitdo-start status              state and options as JSON, for the settings app
 #   8bitdo-start test|rumble ...     for the controller test, see the driver's usage
 #   8bitdo-start set [options]       check, save and apply the driver's options
@@ -33,7 +32,6 @@ case "$1" in
 start) start ;;
 stop) stop ;;
 restart) stop; start ;;
-off) running && kill -USR1 "$pid" ;;
 status)
 	# shellcheck disable=SC2046
 	printf '{"options":"%s","driver":%s}\n' "$(cat "$DIR/options" 2>/dev/null)" \
@@ -48,5 +46,5 @@ set)
 	echo "$*" > "$DIR/options.new" && mv "$DIR/options.new" "$DIR/options" || exit 1
 	if running; then kill -HUP "$pid"; else start; fi       # keeps the controller connected
 	;;
-*) echo "usage: $0 start|stop|restart|off|status|test|rumble|set [options]" >&2; exit 2 ;;
+*) echo "usage: $0 start|stop|restart|status|test|rumble|set [options]" >&2; exit 2 ;;
 esac

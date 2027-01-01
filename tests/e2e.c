@@ -662,49 +662,23 @@ static void test_tv(const char *bin)
 	close(rcu);
 }
 
-/* Turning the controller off, which means not reading it any more. */
-static void test_off(const char *bin)
+/* What the driver remembers over a loss of power. */
+static void test_history(const char *bin)
 {
-	static const uint8_t p_a[20] = { 0, 20, 0, 0x10 };
-	struct emu *e;
 	pid_t drv;
-	int fd, st;
+	int st;
 
 	mkdir("/tmp/opt", 0755);
 	setenv("OPTIONS_FILE", "/tmp/opt/options", 1);
 	tell("/tmp/opt/standby", "230");
-	remove("/tmp/luna");
-	drv = start(bin, "run", "--no-home-remote --power-off");
+	drv = start(bin, "run", NULL);
 	CHECK(WAIT(file_has("/tmp/opt/history", "after 230 to 240 minutes"), 3000), "tells when the TV lost its power");
-	e = plug(3, 0x2dc8, 0x310b, "8BitDo Ultimate 2 Wireless", 0, 0x81, 0x02);
-	CHECK(WAIT(npads() == 1 && e->awake, 6000), "an X-input controller");
-	fd = open_pad(0);
-	report(e, p_a, 20);
-	CHECK(WAIT(key(fd, BTN_A) && e->n_pend > 0, 2000), "is read");
-	kill(drv, SIGUSR1);
-	CHECK(WAIT(!key(fd, BTN_A) && !e->n_pend, 2000), "turned off: its buttons are released, and nobody reads it");
-	ms(3000);
-	CHECK(!e->n_pend, "nor later");
-	unplug(e);
-	ms(1500);
-	CHECK(!luna_calls("powerOff"), "the TV stays on");
-	static const uint8_t d_a[34] = { 1, 8, 127, 127, 127, 127, 0, 0, 1 }, d_none[34] = { 1, 8, 127, 127, 127, 127 };
-	e = plug(3, 0x2dc8, 0x6012, "8BitDo Ultimate 2 Wireless", 3, 0x81, 0);
-	ms(3000);
-	report(e, d_a, 34);
-	CHECK(WAIT(key(fd, BTN_A) && e->n_pend > 0, 3000), "a D-input controller is read");
-	kill(drv, SIGUSR1);
-	CHECK(WAIT(!key(fd, BTN_A) && !e->n_pend, 3000), "and turned off the same way");
-	ms(10000);
-	CHECK(!e->n_pend, "the kernel does not read it either");
-	ms(18000);
-	report(e, d_none, 34);
-	report(e, d_a, 34);
-	CHECK(WAIT(key(fd, BTN_A), 3000), "one that stays on works again");
-	close(fd);
+	tv_power("Active Standby");
+	CHECK(WAIT(file_has("/tmp/opt/standby", "0"), 5000), "notes the time in standby");
+	tv_power("Active");
+	CHECK(WAIT(access("/tmp/opt/standby", F_OK), 5000), "until the TV is on again");
 	kill(drv, SIGTERM);
 	waitpid(drv, &st, 0);
-	unplug(e);
 	unsetenv("OPTIONS_FILE");
 }
 
@@ -723,7 +697,7 @@ static int finish(void)
 	return !!failures;
 }
 
-/* e2e DRIVER [tv|off]: with "tv", only what concerns volume and power; "off": turning controllers off */
+/* e2e DRIVER [tv]: with "tv", only what concerns volume and power */
 int main(int argc, char **argv)
 {
 	static const uint8_t press[20] = { 0, 20, 0x01 | 0x10, 0x10 | 0x01, 200, 7,
@@ -736,7 +710,8 @@ int main(int argc, char **argv)
 	if (argc < 2)
 		return 2;
 	if (argc > 2) {
-		(!strcmp(argv[2], "tv") ? test_tv : test_off)(argv[1]);
+		test_history(argv[1]);
+		test_tv(argv[1]);
 		return finish();
 	}
 

@@ -126,7 +126,6 @@
     $('status').lastElementChild.textContent = text;
   }
 
-  var OFF_WAIT = 32000;         // a little longer than the driver tries
   var MODES = { xinput: 'X-input', dinput: 'D-input' }, modeRow;
 
   function showStatus() {
@@ -380,7 +379,6 @@
     add(actionRow('Button layout', set.maps.length ? set.maps.length + (set.maps.length === 1 ? ' button' : ' buttons') + ' changed' :
       'Change any button, L4, R4 and paddles too, or use one for TV volume.', function () { layout(0); }));
     add(modeRow = modeOf());
-    add(actionRow('Turn the controller off', 'It can take up to half a minute. The TV stays on.', controllerOff));
     group('TV');
     add(pickRow('Controller turns the TV on', 'Needs Quick Start+. Try \u201cAlso asleep\u201d if On does not work; not every TV allows it.',
       [[false, 'Off'], ['on', 'On'], ['asleep', 'Also asleep']], getter('powerOn'), setter('powerOn')));
@@ -782,18 +780,6 @@
     exec('for d in ' + DIRS + '; do [ -x $d/8bitdo-driver ] && $d/8bitdo-driver probe && echo && echo "History:" && tail -n 20 $d/history; done; ' +
       'echo; echo "Log:"; tail -n 40 /tmp/8bitdo-driver.log', function (err, out) {
       log.textContent = err ? err.text : out;
-    });
-  }
-
-  function controllerOff() {
-    if (!adapterMode()) { toast('No controller is connected'); return; }
-    driver('off', function (err) {
-      if (err) { message('The controller could not be turned off', err.text); return; }
-      toast('Turning the controller off');
-      setTimeout(function () {
-        if (!document.hidden && !dialog && adapterMode())
-          message('The controller is still on', 'This one does not turn off by itself. Hold its Home button for 3 seconds.');
-      }, OFF_WAIT);
     });
   }
 

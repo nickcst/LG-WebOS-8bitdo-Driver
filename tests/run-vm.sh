@@ -58,15 +58,14 @@ read -r line < /proc/cmdline
 bin=${line##*drv=}
 case $line in
 *part=main*) e2e /bin/$bin ;;
-*part=tv*) e2e /bin/$bin tv ;;
-*) e2e /bin/$bin off; sh /repo/tests/install-test.sh ;;
+*) e2e /bin/$bin tv; sh /repo/tests/install-test.sh ;;
 esac
 poweroff -f
 INIT
 chmod +x $R/init
 (cd $R && find . | cpio -o -H newc --quiet | gzip -1) > "$B/initramfs.gz"
 
-for arch in armv7 aarch64; do for part in main tv off; do
+for arch in armv7 aarch64; do for part in main tv; do
 	timeout 280 qemu-system-aarch64 -M virt -cpu cortex-a57 -smp 2 -m 512 -nographic -no-reboot \
 		-kernel "$(find "$KROOT/boot" -name 'vmlinuz*')" -initrd $B/initramfs.gz \
 		-append "console=ttyAMA0 quiet loglevel=3 rdinit=/init part=$part drv=8bitdo-driver-$arch" \
@@ -74,12 +73,12 @@ for arch in armv7 aarch64; do for part in main tv off; do
 done; done
 wait
 rc=0
-for arch in armv7 aarch64; do for part in main tv off; do
+for arch in armv7 aarch64; do for part in main tv; do
 	L=$B/$part-$arch.log
 	echo "== $arch, $part: $(grep -a '^E2E' $L || echo 'did not finish')"
 	grep -a '^INSTALL' $L || true
 	grep -a '^FAIL' $L || true
 	grep -aq '^E2E PASSED' $L || rc=1
-	[ $part != off ] || grep -aq '^INSTALL PASSED' $L || rc=1
+	[ $part = main ] || grep -aq '^INSTALL PASSED' $L || rc=1
 done; done
 exit $rc

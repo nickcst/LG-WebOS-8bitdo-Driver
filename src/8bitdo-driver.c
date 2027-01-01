@@ -90,7 +90,6 @@ static int opt_usb_wake;        /* the adapter may end the TV's sleep */
 static int opt_deadzone;        /* percent of the stick's travel */
 static struct { unsigned vid, pid; } extra_ids[MAX_EXTRA_IDS];
 static int n_extra_ids;
-static volatile sig_atomic_t resting;  /* SIGUSR1: turn the controllers off */
 static volatile sig_atomic_t stopping, reloading;
 
 /* ------------------------------------------------------------------ helpers */
@@ -446,8 +445,6 @@ struct xfer {
 };
 
 struct pad {
-	int64_t rest;           /* being turned off until then; 0 = no */
-	int rest_all;           /* all interfaces were taken from the kernel for that */
 	int player;
 	int ufd;                /* uinput, -1 if this slot is empty */
 	char port[32];
@@ -1245,8 +1242,6 @@ static void xinput_reap(struct pad *p)
 		struct xfer *x = u->usercontext;
 
 		x->busy = 0;
-		if (p->rest && u->status != -ENODEV && u->status != -ESHUTDOWN)
-			continue;
 		if (u->status == -ENODEV || u->status == -ESHUTDOWN) {
 			p->dead = 1;
 			return;
@@ -1313,14 +1308,6 @@ static void xinput_timers(struct pad *p, int64_t now)
 	int64_t wait, since;
 	int i;
 
-	if (p->rest) {
-		if (now >= p->rest) {
-			logmsg("player %d: the controller did not turn off, using it again", p->player);
-			p->dead = 1;
-		}
-		return;
-	}
-
 	if (p->out.busy && !p->out.cancelled && now - p->out.started > OUT_TIMEOUT_MS) {
 		ioctl(p->usb, USBDEVFS_DISCARDURB, &p->out.urb);
 		p->out.cancelled = 1;   /* it still has to be reaped */
@@ -1371,6 +1358,8 @@ static int xinput_attach(struct pad *p, const struct usbdev *u)
 		p->usb = -1;
 		return -1;
 	}
+	p->bus = u->bus;
+	p->dev = u->dev;
 	p->ifnum = u->ifnum;
 	p->ep_in = u->ep_in;
 	p->ep_out = u->ep_out;
@@ -1397,64 +1386,8 @@ static void xinput_detach(struct pad *p)
 	}
 	ioctl(p->usb, USBDEVFS_RELEASEINTERFACE, &ifnum);       /* also cancels transfers */
 	driver_ioctl(p->usb, ifnum, USBDEVFS_CONNECT);          /* give it back to xpad */
-	for (ifnum = 0; p->rest_all && ifnum < 8; ifnum++) {
-		unsigned n = ifnum;
-		ioctl(p->usb, USBDEVFS_RELEASEINTERFACE, &n);
-		driver_ioctl(p->usb, ifnum, USBDEVFS_CONNECT);
-	}
-	p->rest = p->rest_all = 0;
 	close(p->usb);
 	p->usb = -1;
-}
-
-/* Turn the controller off. There is no command for that, but when nobody reads the adapter's input
- * any more, controllers drop the connection and turn off. So keep the adapter, for the kernel would
- * read on, and do nothing with it until it reports the controller gone or REST_MS are over. */
-#define REST_MS 25000
-static void rest(struct pad *p)
-{
-	char node[64], dir[64];
-	unsigned n;
-	int i;
-
-	if (p->rest || p->dead || (p->usb < 0 && p->evdev < 0))
-		return;
-	logmsg("player %d: turning the controller off", p->player);
-	if (p->evdev >= 0) {
-		snprintf(node, sizeof node, "/dev/bus/usb/%03d/%03d", p->bus, p->dev);
-		snprintf(dir, sizeof dir, "/sys/bus/usb/devices/%.31s", p->port);
-		if ((i = open_node(node, sysdev(dir), "usb", O_RDWR)) < 0) {
-			logmsg("player %d: cannot open %s: %s", p->player, node, strerror(errno));
-			return;
-		}
-		if (p->raw >= 0)
-			close(p->raw);
-		close(p->evdev);
-		p->evdev = p->raw = -1;
-		p->usb = i;
-		memset(p->in, 0, sizeof p->in);
-		memset(&p->out, 0, sizeof p->out);
-		p->in_retry = 0;
-		p->ifnum = 0;
-		p->rest_all = 1;
-		for (n = 0; n < 8; n++) {
-			unsigned ifnum = n;
-			driver_ioctl(p->usb, n, USBDEVFS_DISCONNECT);
-			ioctl(p->usb, USBDEVFS_CLAIMINTERFACE, &ifnum);
-		}
-	}
-	p->rest = now_ms() + REST_MS;
-	for (i = 0; i < N_IN; i++)
-		if (p->in[i].busy)
-			ioctl(p->usb, USBDEVFS_DISCARDURB, &p->in[i].urb);
-	p->step = -1;
-	p->motor[0] = p->motor[1] = 0;
-	p->home_down = 0;
-	p->home_since = 0;              /* this leaves the TV on */
-	memset(p->state, 0, sizeof p->state);
-	p->mapped = 0;
-	p->guide_held = p->guide_sent = 0;
-	pad_flush(p);
 }
 
 /* ------------------------------------------------------------------ D-input */
@@ -1846,8 +1779,6 @@ static void attach(const struct usbdev *u, int evfd, const char *evname)
 			pad_destroy(p);
 		return;
 	}
-	p->bus = u->bus;
-	p->dev = u->dev;
 	p->expires = 0;
 	p->home_down = 0;
 	p->home_since = 0;
@@ -2032,8 +1963,6 @@ static void on_signal(int sig)
 {
 	if (sig == SIGHUP)
 		reloading = 1;
-	else if (sig == SIGUSR1)
-		resting = 1;
 	else
 		stopping = 1;
 }
@@ -2385,7 +2314,6 @@ static int run(void)
 	signal(SIGTERM, on_signal);
 	signal(SIGINT, on_signal);
 	signal(SIGHUP, on_signal);
-	signal(SIGUSR1, on_signal);
 	signal(SIGPIPE, SIG_IGN);
 	signal(SIGCHLD, SIG_IGN);       /* reap open_app() children automatically */
 	uev = open_uevents();
@@ -2400,11 +2328,6 @@ static int run(void)
 			reloading = 0;
 			reload();
 			next_scan = 0;
-		}
-		if (resting) {
-			resting = 0;
-			for (i = 0; i < MAX_PADS; i++)
-				rest(&pads[i]);
 		}
 		if (now >= next_scan) {
 			scan();

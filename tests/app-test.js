@@ -43,7 +43,6 @@ const check = (ok, what) => { console.log((ok ? 'ok    ' : 'FAIL  ') + what); if
         })();
       });
     }
-    if (/8bitdo-start off/.test(command)) { tv.off = true; return { returnValue: true, stdoutString: '' }; }
     if (/8bitdo-start rumble/.test(command)) return { returnValue: true, stdoutString: '' };
     if (/listApps/.test(command)) return { returnValue: true, stdoutString: JSON.stringify({ returnValue: true, apps: [
       { id: 'com.example.tv', title: 'Zebra TV' }, { id: 'com.example.game', title: 'Arcade' }, { id: 'hidden', title: 'Hidden', visible: false }] }) };
@@ -257,8 +256,6 @@ const check = (ok, what) => { console.log((ok ? 'ok    ' : 'FAIL  ') + what); if
   tv.state = 'dinput';
   check(await waitText('.focus em', 'D-input'), 'and when it changes');
   await key('Enter'); await shot('mode'); await key('Enter');
-  await row('Turn the controller off'); await shot('off'); await key('Enter');
-  check(await waitText('#toast', 'Turning the controller off') && tv.off, 'turns the controller off');
   await row('Diagnostics'); await key('Enter');
   check(await waitText('.log', 'Log:'), 'diagnostics');
   await key('Enter');
