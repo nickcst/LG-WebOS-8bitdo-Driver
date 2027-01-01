@@ -21,13 +21,16 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include <linux/input.h>
 #include <linux/uinput.h>
 
-#define VHCI "/sys/devices/platform/vhci_hcd.0/"
+/* without the number in old kernels */
+#define VHCI_FILE(name) (access("/sys/devices/platform/vhci_hcd.0", F_OK) ? "/sys/devices/platform/vhci_hcd/" name : \
+	"/sys/devices/platform/vhci_hcd.0/" name)
 #define MAXQ 64
 
 static int failures;
@@ -86,8 +89,12 @@ static const uint8_t hid_u2[] = {
 	0x06, 0x00, 0xff, 0x85, 0x05, 0x09, 0x01, 0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08, 0x95, 0x04, 0x91, 0x02,
 	0xc0,
 };
+/* what an Ultimate 2 adapter is without a controller: HID, but no gamepad */
+static const uint8_t hid_wait[] = { 0x06, 0xa0, 0xff, 0x09, 0x01, 0xa1, 0x01, 0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08,
+	0x95, 0x40, 0x09, 0x02, 0x81, 0x02, 0x95, 0x40, 0x09, 0x03, 0x91, 0x02, 0xc0 };
 static const struct { const uint8_t *d; int len; } hids[] = {
-	{ 0 }, { hid_desc, sizeof hid_desc }, { hid_2c, sizeof hid_2c }, { hid_u2, sizeof hid_u2 } };
+	{ 0 }, { hid_desc, sizeof hid_desc }, { hid_2c, sizeof hid_2c }, { hid_u2, sizeof hid_u2 },
+	{ hid_wait, sizeof hid_wait } };
 
 static int rd(int fd, void *b, size_t n)
 {
@@ -254,7 +261,7 @@ static struct emu *plug(int port, uint16_t vid, uint16_t pid, const char *produc
 	e->sock = sv[1];
 	pthread_create(&e->thr, NULL, emu_main, e);
 	snprintf(b, sizeof b, "%d %d %d %d", port, sv[0], (1 << 16) | (port + 2), 2);
-	for (int i = 0; wr(VHCI "attach", b); i++) {    /* a port takes a moment to become free */
+	for (int i = 0; wr(VHCI_FILE("attach"), b); i++) {    /* a port takes a moment to become free */
 		if (i == 30)
 			perror("vhci attach"), exit(3);
 		usleep(100000);
@@ -267,7 +274,7 @@ static void unplug(struct emu *e)
 {
 	char b[16];
 	snprintf(b, sizeof b, "%d", e->port);
-	wr(VHCI "detach", b);
+	wr(VHCI_FILE("detach"), b);
 	pthread_join(e->thr, NULL);
 	close(e->sock);
 }
@@ -450,7 +457,12 @@ static int plug_rcu(void)
 		ioctl(fd, UI_SET_EVBIT, EV_KEY);
 		for (i = 0; i < 10; i++)
 			ioctl(fd, UI_SET_KEYBIT, keys[i]);
-		if (ioctl(fd, UI_DEV_SETUP, &s) || ioctl(fd, UI_DEV_CREATE))
+		if (ioctl(fd, UI_DEV_SETUP, &s)) {      /* before Linux 4.5 */
+			struct uinput_user_dev u = { .name = "LGE RCU" };
+			if (write(fd, &u, sizeof u) < 0)
+				return -1;
+		}
+		if (ioctl(fd, UI_DEV_CREATE))
 			return -1;
 	}
 	ms(300);
@@ -543,11 +555,12 @@ static void test_tv(const char *bin)
 	ms(7000);
 	CHECK(!luna_calls("powerOff"), "a controller that goes idle leaves the TV on");
 	CHECK(file_has(waker, "enabled") && file_has(root, "enabled"), "the waiting adapter may wake the TV");
-	struct emu *e2 = plug(1, 0x2dc8, 0x301c, "IDLE", 1, 0x81, 0);
+	struct emu *e2 = plug(1, 0x2dc8, 0x6013, "8BitDo Ultimate 2 Wireless Controller for PC", 4, 0x81, 0);
 	char waker2[128];
 	snprintf(waker2, sizeof waker2, "%s", waker);
 	strstr(waker2, "-4/")[1] = '2';
-	CHECK(WAIT(file_has(waker2, "enabled"), 5000) && file_has(waker, "enabled"), "and so may a second one");
+	CHECK(WAIT(file_has(waker2, "enabled"), 5000) && file_has(waker, "enabled"), "and so may one that is not named IDLE");
+	CHECK(!strstr(output(bin, "status"), "\"dinput\""), "which is not taken for a D-input controller");
 
 	/* turned on while the TV is in standby */
 	tv_power("Active Standby");
@@ -582,6 +595,22 @@ static void test_tv(const char *bin)
 	ms(5500);
 	CHECK(!count(rcu, KEY_POWER, 1), "without the power key, which would turn it off");
 
+	/* while the app explains how to turn the controller off */
+	kill(drv, SIGUSR1);
+	ms(200);
+	close(fd);
+	WAIT(npads() == 1, 3000);
+	fd = open_pad(0);
+	report(e, home, 20);
+	ms(2600);
+	CHECK(!key(fd, BTN_MODE), "Home does nothing else then");
+	unplug(e);
+	ms(2000);
+	CHECK(luna_calls("powerOff") == 1, "and leaves the TV on");
+	e = plug(3, 0x2dc8, 0x310b, "8BitDo Ultimate 2 Wireless", 0, 0x81, 0x02);
+	WAIT(e->awake, 5000);
+	ms(7000);
+
 	/* an adapter that does not show that it waits, and a quick hand */
 	report(e, home, 20);
 	ms(2600);
@@ -593,6 +622,7 @@ static void test_tv(const char *bin)
 	CHECK(WAIT(luna_calls("power/powerOn") == 3, 3000), "and on after two seconds");
 	tv_power("Active");
 	ms(1500);
+	ms(9500);                       /* no quick restart any more */
 	/* the remote turns the TV off, and its USB port loses power for a moment */
 	tv_power("Active Standby");
 	unplug(e);
@@ -655,10 +685,151 @@ static void test_tv(const char *bin)
 	report(e, p_a, 20);
 	CHECK(WAIT(key(fd, BTN_A), 2000) && !key(rcu, KEY_ENTER), "Home gets the controller");
 	close(fd);
-	unplug(e);
 	kill(drv, SIGTERM);
 	waitpid(drv, &st, 0);
+	unplug(e);
 	close(rcu);
+}
+
+/* A controller that is turned off, and the TV with it, and right on again. */
+static void test_restart(const char *bin)
+{
+	static const uint8_t none[20] = { 0, 20 }, home[20] = { 0, 20, 0, 4 };
+	int rcu = plug_rcu(), st;
+	struct emu *e;
+	pid_t drv;
+
+	remove("/tmp/luna");
+	tv_power("Active");
+	drv = start(bin, "run", "--power-on --power-off");
+	e = plug(3, 0x2dc8, 0x310b, "8BitDo Ultimate 2 Wireless", 0, 0x81, 0x02);
+	WAIT(e->awake && npads() == 1, 6000);
+	report(e, none, 20);
+	ms(1500);
+	report(e, home, 20);
+	ms(2600);
+	unplug(e);
+	CHECK(WAIT(luna_calls("powerOff") == 1, 2000), "the TV is turned off by hand");
+	tv_power("Active Standby");
+	ms(1300);
+	e = plug(3, 0x2dc8, 0x310b, "8BitDo Ultimate 2 Wireless", 0, 0x81, 0x02);
+	CHECK(WAIT(luna_calls("power/powerOn") == 1, 3000), "and right on again");
+	tv_power("Active");
+	ms(1000);
+	tv_power("Active Standby");
+	CHECK(WAIT(luna_calls("power/powerOn") == 2, 5000), "once more if the TV only then finishes turning off");
+	tv_power("Active");
+	ms(5500);
+	CHECK(!count(rcu, KEY_POWER, 1), "and the TV, on again, is not turned off");
+
+	/* back before the TV even says that it turns off */
+	report(e, home, 20);
+	ms(2600);
+	unplug(e);
+	CHECK(WAIT(luna_calls("powerOff") == 2, 2000), "turned off again");
+	ms(1300);
+	e = plug(3, 0x2dc8, 0x310b, "8BitDo Ultimate 2 Wireless", 0, 0x81, 0x02);
+	WAIT(e->awake, 5000);
+	ms(1000);
+	tv_power("Active Standby");
+	CHECK(WAIT(luna_calls("power/powerOn") == 3, 3000), "a controller that is back before the TV is off turns it on, too");
+	tv_power("Active");
+	ms(5500);
+	CHECK(!count(rcu, KEY_POWER, 1) && luna_calls("power/powerOn") == 3, "and it stays on");
+	kill(drv, SIGTERM);
+	waitpid(drv, &st, 0);
+}
+
+/* An adapter in D-input mode that the kernel failed to set up. */
+static void test_repair(const char *bin)
+{
+	struct emu *e = plug(1, 0x2dc8, 0x6012, "8BitDo Ultimate 2 Wireless", 3, 0x81, 0);
+	pid_t drv;
+	int st;
+
+	ms(1500);
+	CHECK(strstr(output(bin, "status"), "\"dinput\"") != NULL, "a D-input controller is seen without the driver");
+	CHECK(!wr("/sys/bus/usb/drivers/usbhid/unbind", "1-2:1.0"), "the kernel gives it up");
+	ms(300);
+	CHECK(strstr(output(bin, "status"), "\"connecting\"") != NULL, "that is not the same as off");
+	drv = start(bin, "run", NULL);
+	CHECK(WAIT(npads() >= 1 && strstr(output(bin, "status"), "\"dinput\""), 12000), "the driver has it set up again");
+	kill(drv, SIGTERM);
+	waitpid(drv, &st, 0);
+	unplug(e);
+	ms(500);
+}
+
+/* The driver's own app can not see a Switch controller. */
+static void test_switch(const char *bin)
+{
+	static const uint8_t none[20] = { 0, 20 }, p_a[20] = { 0, 20, 0, 0x10 };
+	int rcu = plug_rcu(), fd, st;
+	struct emu *e;
+	pid_t drv;
+
+	setenv("OPTIONS_FILE", "/tmp/options", 1);
+	tell("/tmp/front", "{\"appId\":\"com.nickcst.eightbitdo\",\"returnValue\":true}");
+	drv = start(bin, "run", "--no-home-remote");
+	e = plug(2, 0x2dc8, 0x310b, "8BitDo Ultimate 2 Wireless", 0, 0x81, 0x02);
+	WAIT(e->awake && npads() == 1, 6000);
+	ms(1000);
+	fd = open_pad(0);
+	report(e, p_a, 20);
+	CHECK(WAIT(key(fd, BTN_A), 2000) && !key(rcu, KEY_ENTER), "the app gets a controller that it can see");
+	report(e, none, 20);
+	ms(100);
+	close(fd);
+	tell("/tmp/options", "--pad switch --no-home-remote");
+	kill(drv, SIGHUP);
+	ms(1200);
+	report(e, p_a, 20);
+	CHECK(WAIT(key(rcu, KEY_ENTER), 1000), "a Switch controller acts as the remote there, from the start");
+	report(e, none, 20);
+	CHECK(WAIT(!key(rcu, KEY_ENTER), 1000), "and lets go");
+	ms(2500);
+	fd = open_pad(0);
+	report(e, p_a, 20);
+	CHECK(WAIT(key(rcu, KEY_ENTER), 1000) && !key(fd, BTN_A), "also once the new pad is there");
+	report(e, none, 20);
+	output(bin, "test x");
+	ms(500);
+	report(e, p_a, 20);
+	CHECK(WAIT(key(fd, BTN_A), 1000) && !key(rcu, KEY_ENTER), "but not in the controller test");
+	report(e, none, 20);
+	ms(2500);
+	report(e, p_a, 20);
+	CHECK(WAIT(key(rcu, KEY_ENTER), 1000) && !key(fd, BTN_A), "until that ends");
+	report(e, none, 20);
+	tell("/tmp/front", "{\"appId\":\"com.example.game\",\"returnValue\":true}");
+	ms(1500);
+	report(e, p_a, 20);
+	CHECK(WAIT(key(fd, BTN_A), 2000) && !key(rcu, KEY_ENTER), "and other apps get the controller");
+	close(fd);
+	kill(drv, SIGTERM);
+	waitpid(drv, &st, 0);
+	unplug(e);
+	unsetenv("OPTIONS_FILE");
+}
+
+/* What the driver remembers over a loss of power. */
+static void test_history(const char *bin)
+{
+	pid_t drv;
+	int st;
+
+	mkdir("/tmp/opt", 0755);
+	setenv("OPTIONS_FILE", "/tmp/opt/options", 1);
+	tell("/tmp/opt/standby", "230");
+	drv = start(bin, "run", NULL);
+	CHECK(WAIT(file_has("/tmp/opt/history", "after 230 to 240 minutes"), 3000), "tells when the TV lost its power");
+	tv_power("Active Standby");
+	CHECK(WAIT(file_has("/tmp/opt/standby", "0"), 5000), "notes the time in standby");
+	tv_power("Active");
+	CHECK(WAIT(access("/tmp/opt/standby", F_OK), 5000), "until the TV is on again");
+	kill(drv, SIGTERM);
+	waitpid(drv, &st, 0);
+	unsetenv("OPTIONS_FILE");
 }
 
 /* What the luna-send stand-in reports about the on-screen keyboard. */
@@ -689,6 +860,13 @@ int main(int argc, char **argv)
 	if (argc < 2)
 		return 2;
 	if (argc > 2) {
+		if (!strcmp(argv[2], "restart")) {
+			test_history(argv[1]);
+			test_repair(argv[1]);
+			test_switch(argv[1]);
+			test_restart(argv[1]);
+			return finish();
+		}
 		test_tv(argv[1]);
 		return finish();
 	}
@@ -1173,10 +1351,19 @@ int main(int argc, char **argv)
 	ms(100);
 	close(fd);
 	a->led = 99;
-	CHECK(OPTIONS("-v --pad ds4\n"), "controller type changed");
-	ms(500);
-	CHECK(npads() == 1 && a->led == 99, "the pad is replaced, the adapter stays attached");
+	report(a, press, 20);
 	fd = open_pad(0);
+	CHECK(WAIT(key(fd, BTN_X), 2000), "a button is held");
+	CHECK(OPTIONS("-v --pad ds4\n"), "while the controller type changes");
+	CHECK(WAIT(!key(fd, BTN_X), 250) && npads() == 1, "it is released before the old pad goes away");
+	close(fd);
+	CHECK(WAIT(npads() == 0, 1000), "which then does");
+	CHECK(WAIT(npads() == 1, 4000) && a->led == 99, "the pad is replaced, the adapter stays attached");
+	fd = open_pad(0);
+	ms(900);
+	CHECK(!key(fd, BTN_A), "the held button is not pressed on the new one");
+	report(a, none, 20);
+	ms(50);
 	CHECK(looks_like(fd, "Sony Interactive Entertainment Wireless Controller", 0x09cc, 255), "as the new type");
 	report(a, press, 20);
 	CHECK(WAIT(key(fd, BTN_A), 2000) && !key(fd, BTN_Y), "without the old assignments");

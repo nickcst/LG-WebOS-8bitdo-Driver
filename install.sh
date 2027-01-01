@@ -52,7 +52,7 @@ done
 
 for other in /var/lib/webosbrew/init.d/*; do
 	case "$other" in
-	*/50-8bitdo-driver) ;;
+	*/00-8bitdo-driver|*/50-8bitdo-driver) ;;
 	*8bitdo*|*ultimate2c*)
 		echo "WARNING: $other looks like another 8BitDo driver. Two drivers fight over the"
 		echo "         adapter: uninstall that one and reboot the TV." ;;
@@ -67,10 +67,12 @@ cp 8bitdo-start uninstall.sh "$DIR/"
 chmod 755 "$DIR/8bitdo-start" "$DIR/uninstall.sh"
 echo "$OPTS" > "$DIR/options"
 mkdir -p /var/lib/webosbrew/init.d
-# Homebrew Channel runs everything in init.d at boot; names must not contain dots.
+# Homebrew Channel runs everything in init.d at boot, one after the other; names must
+# not contain dots.
 printf '#!/bin/sh\n[ -x %s ] && %s start\nexit 0\n' "$DIR/8bitdo-start" "$DIR/8bitdo-start" \
-	> /var/lib/webosbrew/init.d/50-8bitdo-driver
-chmod 755 /var/lib/webosbrew/init.d/50-8bitdo-driver
+	> /var/lib/webosbrew/init.d/00-8bitdo-driver
+chmod 755 /var/lib/webosbrew/init.d/00-8bitdo-driver
+rm -f /var/lib/webosbrew/init.d/50-8bitdo-driver        # its name before 1.13
 
 "$DIR/8bitdo-start" start
 sleep 3

@@ -90,7 +90,10 @@ static int opt_usb_wake;        /* the adapter may end the TV's sleep */
 static int opt_deadzone;        /* percent of the stick's travel */
 static struct { unsigned vid, pid; } extra_ids[MAX_EXTRA_IDS];
 static int n_extra_ids;
-static volatile sig_atomic_t stopping, reloading;
+static volatile sig_atomic_t stopping, reloading, quiet;
+#define QUIET_MS 10000
+static int64_t quiet_until;     /* SIGUSR1: the app explains how to turn the controller off and on, so that
+				 * its Home button does nothing else for a while */
 
 /* ------------------------------------------------------------------ helpers */
 
@@ -117,6 +120,40 @@ __attribute__((format(printf, 1, 2))) static void logmsg(const char *fmt, ...)
 	va_end(ap);
 	strftime(ts, sizeof ts, "%F %T", gmtime_r(&t, &tm));
 	dprintf(2, "%s %s\n", ts, line);
+}
+
+/* A few lines that outlive a loss of power, next to the options file: /tmp does not. */
+#define HISTORY_MAX 8192
+static int beside_options(const char *name, char *path, size_t len)
+{
+	const char *o = getenv("OPTIONS_FILE"), *slash = o ? strrchr(o, '/') : NULL;
+
+	return slash && snprintf(path, len, "%.*s/%s", (int)(slash - o), o, name) < (int)len;
+}
+
+__attribute__((format(printf, 1, 2))) static void history(const char *fmt, ...)
+{
+	char path[256], line[256], old[HISTORY_MAX], ts[32];
+	time_t t = time(NULL);
+	struct tm tm;
+	struct stat st;
+	va_list ap;
+	int fd, n = 0;
+
+	va_start(ap, fmt);
+	vsnprintf(line, sizeof line, fmt, ap);
+	va_end(ap);
+	logmsg("%s", line);
+	if (!beside_options("history", path, sizeof path) ||
+	    (fd = open(path, O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC, 0644)) < 0)
+		return;
+	if (!fstat(fd, &st) && st.st_size > HISTORY_MAX) {      /* keep the newer half */
+		n = pread(fd, old, sizeof old, st.st_size - HISTORY_MAX / 2);
+		if (ftruncate(fd, 0) || (n > 0 && write(fd, old, n) < 0)) { }
+	}
+	strftime(ts, sizeof ts, "%F %T", gmtime_r(&t, &tm));
+	dprintf(fd, "%s %s\n", ts, line);
+	close(fd);
 }
 
 static const char *hex(const uint8_t *d, int n)
@@ -411,6 +448,9 @@ struct xfer {
 };
 
 struct pad {
+	const struct identity *id;      /* what the virtual pad looks like */
+	enum { SWAP_RELEASE = 1, SWAP_GONE, SWAP_SETTLE } swap;         /* it is being replaced; 0 = no */
+	int64_t swap_at;        /* time for the next step */
 	int player;
 	int ufd;                /* uinput, -1 if this slot is empty */
 	char port[32];
@@ -469,11 +509,39 @@ struct pad {
 
 static struct pad pads[MAX_PADS];
 
+/* Kernels before 4.5, as in webOS 5 and older, do not know UI_DEV_SETUP and UI_ABS_SETUP. They want
+ * it all in one structure, and start every axis at 0, which need not be its centre. */
+static int uinput_old(int fd, const struct uinput_setup *s, const struct input_absinfo *abs)
+{
+	struct uinput_user_dev d = { .id = s->id, .ff_effects_max = s->ff_effects_max };
+	struct input_event ev[N_STATE - A_X + 1];
+	int i, n = 0;
+
+	memset(ev, 0, sizeof ev);
+	memcpy(d.name, s->name, sizeof d.name);
+	for (i = 0; i < N_STATE - A_X; i++) {
+		d.absmin[AXES[i]] = abs[i].minimum;
+		d.absmax[AXES[i]] = abs[i].maximum;
+		d.absfuzz[AXES[i]] = abs[i].fuzz;
+		d.absflat[AXES[i]] = abs[i].flat;
+		if (!abs[i].value)
+			continue;
+		ev[n].type = EV_ABS;
+		ev[n].code = AXES[i];
+		ev[n++].value = abs[i].value;
+	}
+	if (write(fd, &d, sizeof d) != sizeof d || ioctl(fd, UI_DEV_CREATE))
+		return -1;
+	if (n && write(fd, ev, (n + 1) * sizeof *ev) < 0) { }
+	return 0;
+}
+
 static int uinput_try(struct pad *p, int rumble)
 {
 	const struct identity *id = identity;
 	struct uinput_setup s = { .id = { BUS_USB, id->vendor, id->product, id->version } };
-	int fd = open_uinput(O_RDWR | O_NONBLOCK), i, bad;
+	struct input_absinfo abs[N_STATE - A_X] = { { 0 } };
+	int fd = open_uinput(O_RDWR | O_NONBLOCK), i, bad, old = 0;
 
 	if (fd < 0)
 		return -1;
@@ -501,22 +569,26 @@ static int uinput_try(struct pad *p, int rumble)
 			a.absinfo.value = axis_value(i, 0);
 		}
 		bad |= ioctl(fd, UI_SET_ABSBIT, a.code);
-		bad |= ioctl(fd, UI_ABS_SETUP, &a);
+		old |= ioctl(fd, UI_ABS_SETUP, &a);
+		abs[i - A_X] = a.absinfo;
 	}
 	if (rumble) {
 		bad |= ioctl(fd, UI_SET_EVBIT, EV_FF) | ioctl(fd, UI_SET_FFBIT, FF_RUMBLE);
 		s.ff_effects_max = MAX_EFFECTS;
 	}
 	strcpy(s.name, identity->name);
-	bad |= ioctl(fd, UI_SET_PHYS, "8bitdo-driver/input0");
-	bad |= ioctl(fd, UI_DEV_SETUP, &s);
-	if (bad || ioctl(fd, UI_DEV_CREATE)) {
+	/* 64-bit kernels before 4.15 know only the number that this has for 64-bit programs */
+	bad |= ioctl(fd, UI_SET_PHYS, "8bitdo-driver/input0") &&
+	       ioctl(fd, _IOW(UINPUT_IOCTL_BASE, 108, uint64_t), "8bitdo-driver/input0");
+	old = old || ioctl(fd, UI_DEV_SETUP, &s);
+	if (bad || (old ? uinput_old(fd, &s, abs) : ioctl(fd, UI_DEV_CREATE))) {
 		int e = errno;
 		close(fd);
 		errno = e;
 		return -1;
 	}
 	p->ufd = fd;
+	p->id = id;
 	p->rumble_ok = rumble;
 	return 0;
 }
@@ -538,6 +610,10 @@ static int pad_create(struct pad *p, const char *port, int rumble)
 	logmsg("player %d: virtual pad created%s", p->player, p->rumble_ok ? " (with rumble)" : "");
 	return 0;
 }
+
+#define SWAP_RELEASE_MS 300
+#define SWAP_GONE_MS 1500
+#define SWAP_SETTLE_MS 500
 
 static void pad_destroy(struct pad *p)
 {
@@ -705,6 +781,13 @@ static void guide_update(struct pad *p, int *out)
 	int down = out[K_MODE];
 
 	out[K_MODE] = 0;
+	if (now < quiet_until) {
+		p->guide_held = down;
+		p->guide_long = 1;      /* nor when it is released later */
+		p->guide_follow = 0;
+		p->guide_sent = 0;
+		return;
+	}
 	if (down && !p->guide_held) {
 		p->guide_since = now;
 		p->guide_long = p->guide_follow = 0;
@@ -748,7 +831,12 @@ enum { RC_UP, RC_DOWN, RC_LEFT, RC_RIGHT, RC_OK, RC_BACK, RC_VOLUP, RC_VOLDOWN, 
 static const uint16_t REMOTE_KEYS[N_REMOTE] = { KEY_UP, KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_ENTER, 412,
 	KEY_VOLUMEUP, KEY_VOLUMEDOWN, KEY_MUTE, KEY_POWER };
 #define RC_REPEATS (RC_ARROWS | 1u << RC_VOLUP | 1u << RC_VOLDOWN)
-static int keyboard_open, home_open, remote_fd = -1, remote_repeats;
+/* The browser that runs TV apps leaves Nintendo controllers to code that only works with real ones, so
+ * the driver's own app can not see a virtual one. While it is in front, they act as the remote, too,
+ * except in its controller test. */
+#define OWN_APP "com.nickcst.eightbitdo"
+#define TEST_FILE "/tmp/8bitdo-driver.test"
+static int app_open, keyboard_open, home_open, remote_fd = -1, remote_repeats;
 
 static int remote_open(void)
 {
@@ -852,7 +940,7 @@ static void remote_update(struct pad *p, int *out)
 	if (toggle && !p->toggle_held)
 		p->remote_toggled ^= 1;
 	p->toggle_held = toggle;
-	on = (keyboard_open || home_open) ^ p->remote_toggled;
+	on = (keyboard_open || home_open || app_open) ^ p->remote_toggled;
 	if (!on && !p->remote && !p->remote_sent) {
 		keys = 0;
 	} else {
@@ -901,6 +989,12 @@ static void remote_repeat(struct pad *p, int64_t now)
 static char tv_state[32];       /* as the TV calls it, without spaces; "" = unknown */
 static int tv_changing;
 static int64_t resumed_at;      /* when the TV last came out of sleep */
+/* A controller that is back soon after the driver turned the TV off: a quick restart. The TV may still
+ * finish turning off, before or after it was told to turn on, so keep at it for a while. */
+#define RESTART_MS 10000        /* not longer: the remote may turn it off, too */
+#define RESTART_TRIES 3
+static int64_t turned_off_at, restart_until, restart_next;
+static int restart_tries;
 static int64_t power_on_at, power_on_until, power_on_check_at, power_off_at, power_check_at, power_release;        /* 0 = not due */
 
 static int tv_standby(void)
@@ -1043,6 +1137,7 @@ static void pad_flush(struct pad *p)
 {
 	struct event ev[N_STATE + 3];   /* trigger buttons and EV_SYN come on top */
 	int out[N_STATE], i, n = 0;
+	const struct identity *next = identity;
 
 	if (p->state[K_MODE] && !p->home_down) {
 		p->home_down = 1;
@@ -1052,13 +1147,18 @@ static void pad_flush(struct pad *p)
 		p->home_let_go = now_ms();
 	}
 	assign_buttons(p, out);
-	if (opt_guide.kind != GUIDE_PASS || opt_guide_hold.kind != GUIDE_PASS)
+	if (opt_guide.kind != GUIDE_PASS || opt_guide_hold.kind != GUIDE_PASS || p->guide_held || now_ms() < quiet_until)
 		guide_update(p, out);
 	if (opt_deadzone) {
 		dead_zone(&out[A_X], &out[A_Y]);
 		dead_zone(&out[A_RX], &out[A_RY]);
 	}
 	remote_update(p, out);
+	if (p->ufd < 0)
+		return;
+	if (p->swap)
+		memset(out, 0, sizeof out);
+	identity = p->id;               /* until it is replaced, the codes of the old one */
 	memset(ev, 0, sizeof ev);
 	for (i = 0; i < N_STATE; i++) {
 		int trigger = i == A_Z || i == A_RZ;
@@ -1075,6 +1175,7 @@ static void pad_flush(struct pad *p)
 		ev[n].code = i < A_X ? key_code(i) : AXES[i - A_X];
 		ev[n++].value = i < A_X ? out[i] : axis_value(i, out[i]);
 	}
+	identity = next;
 	if (!n)
 		return;
 	n++;                            /* the zeroed event is EV_SYN/SYN_REPORT */
@@ -1533,6 +1634,32 @@ static int open_hidraw(const char *evname)
 	return fd;
 }
 
+/* Does this event device have the buttons and sticks of a gamepad? Asks sysfs: opening the device and
+ * closing it again makes the kernel start and stop reading the adapter, which can upset it while a
+ * controller connects. */
+static int looks_like_gamepad(const char *evname)
+{
+	static const struct { const char *file; int bits[2]; } want[] = {
+		{ "key", { BTN_GAMEPAD, BTN_GAMEPAD } }, { "abs", { ABS_X, ABS_Y } } };
+	char dir[96], b[512], *w;
+	int i, j, k, n;
+
+	snprintf(dir, sizeof dir, "/sys/class/input/%.31s/device/capabilities", evname);
+	for (i = 0; i < 2; i++) {
+		unsigned long word[64] = { 0 };         /* the highest comes first */
+		if (sysread(dir, want[i].file, b, sizeof b))
+			return 0;
+		for (n = 0, w = strtok(b, " \n"); w && n < 64; w = strtok(NULL, " \n"))
+			word[n++] = strtoul(w, NULL, 16);
+		for (j = 0; j < 2; j++) {
+			k = n - 1 - want[i].bits[j] / (int)(8 * sizeof *word);
+			if (k < 0 || !(word[k] >> want[i].bits[j] % (8 * sizeof *word) & 1))
+				return 0;
+		}
+	}
+	return 1;
+}
+
 /* Is this event device a gamepad? Opens it; returns the fd or -1. */
 static int open_gamepad(const char *evname)
 {
@@ -1540,6 +1667,8 @@ static int open_gamepad(const char *evname)
 	char node[64], sys[96];
 	int fd;
 
+	if (!looks_like_gamepad(evname))
+		return -1;
 	snprintf(node, sizeof node, "/dev/input/%.31s", evname);
 	snprintf(sys, sizeof sys, "/sys/class/input/%.31s", evname);
 	if ((fd = open_node(node, sysdev(sys), "event", O_RDWR | O_NONBLOCK)) < 0)
@@ -1663,7 +1792,7 @@ static struct pad *slot_for(const char *port)
 		if (p->ufd >= 0 && p->expires && !strcmp(p->port, port))
 			return p;       /* the adapter came back: same pad, same player */
 	for (p = pads; p < pads + MAX_PADS; p++)
-		if (p->ufd < 0)
+		if (p->ufd < 0 && p->usb < 0 && p->evdev < 0)
 			return p;
 	for (p = pads; p < pads + MAX_PADS; p++)
 		if (p->expires && (!spare || p->expires < spare->expires))
@@ -1683,6 +1812,38 @@ static int port_active(const char *port)
 	return 0;
 }
 
+/* The USB ports in use by the running driver, for its "status" and "probe" commands. */
+#define PORTS_FILE "/tmp/8bitdo-driver.ports"
+
+static void ports_note(void)
+{
+	FILE *f = fopen(PORTS_FILE ".new", "w");
+	struct pad *p;
+
+	if (!f)
+		return;
+	for (p = pads; p < pads + MAX_PADS; p++)
+		if (p->usb >= 0 || p->evdev >= 0)
+			fprintf(f, "%s\n", p->port);
+	if (!fclose(f))
+		rename(PORTS_FILE ".new", PORTS_FILE);
+}
+
+static int in_use(const struct usbdev *u)
+{
+	FILE *f = fopen(PORTS_FILE, "r");
+	char line[40];
+	int found = 0;
+
+	while (f && !found && fgets(line, sizeof line, f)) {
+		line[strcspn(line, "\n")] = 0;
+		found = !strcmp(line, u->port);
+	}
+	if (f)
+		fclose(f);
+	return found;
+}
+
 static void detach(struct pad *p)
 {
 	if (p->usb < 0 && p->evdev < 0)
@@ -1691,7 +1852,9 @@ static void detach(struct pad *p)
 	int by_hand = p->home_since && end - p->home_since >= OFF_HOLD_MS && now - end <= OFF_LET_GO_MS;
 	logmsg("player %d: adapter disconnected%s", p->player, by_hand ? ", controller turned off by hand" : "");
 	went_away(p->port, by_hand);
-	if (by_hand && opt_power_off && !stopping)
+	if (by_hand && opt_power_off && now < quiet_until)
+		logmsg("the TV is left on, as the app asked");
+	else if (by_hand && opt_power_off && !stopping)
 		power_off_at = now + 400;       /* unless it comes right back */
 	p->home_down = 0;
 	p->home_since = 0;
@@ -1706,12 +1869,16 @@ static void detach(struct pad *p)
 		close(p->raw);
 	}
 	p->evdev = p->raw = -1;
+	ports_note();
 	p->raw_bits = p->raw_rumble = 0;
 	memset(p->state, 0, sizeof p->state);
 	p->mapped = 0;
 	memset(p->spare, 0, sizeof p->spare);
 	p->guide_held = p->guide_sent = 0;      /* not a press: no action */
 	pad_flush(p);                   /* release everything */
+	if (p->swap && p->swap != SWAP_SETTLE)
+		pad_destroy(p);
+	p->swap = 0;
 	p->expires = now_ms() + GRACE_MS;
 }
 
@@ -1745,10 +1912,12 @@ static void attach(const struct usbdev *u, int evfd, const char *evname)
 			pad_destroy(p);
 		return;
 	}
+	ports_note();
 	p->expires = 0;
 	p->home_down = 0;
 	p->home_since = 0;
 	power_off_at = 0;
+	power_check_at = 0;     /* the TV may be on again by then, and is meant to be */
 	if (opt_power_on && (idle_before(u->port, 0) || went_away(u->port, -1))) {
 		power_on_at = now_ms() + (resumed_at && now_ms() - resumed_at < 15000 ? 0 : 300);
 		power_on_until = now_ms() + 15000;
@@ -1848,23 +2017,144 @@ static int idle_in_use(const struct usbdev *u, const char *evname)
 	return tab[i].used;
 }
 
-/* Does the running driver use this "idle" adapter after all? */
-static int idle_grabbed(const struct usbdev *u)
+static int has_gamepad(const struct usbdev *u)
 {
 	struct dirent **ents;
 	struct usbdev e;
-	int n = scandir("/sys/class/input", &ents, is_event, versionsort), i, fd, found = 0;
+	int n = scandir("/sys/class/input", &ents, is_event, versionsort), i, found = 0;
 
-	for (i = 0; i < n; free(ents[i++])) {
-		if (found || event_usbdev(ents[i]->d_name, &e) || e.bus != u->bus || e.dev != u->dev ||
-		    (fd = open_gamepad(ents[i]->d_name)) < 0)
-			continue;
-		found = ioctl(fd, EVIOCGRAB, 1) && errno == EBUSY;
-		close(fd);
-	}
+	for (i = 0; i < n; free(ents[i++]))
+		found = found || (!event_usbdev(ents[i]->d_name, &e) && e.bus == u->bus && e.dev == u->dev &&
+				  looks_like_gamepad(ents[i]->d_name));
 	if (n >= 0)
 		free(ents);
 	return found;
+}
+
+/* What an adapter is up to. "idle": no controller is connected to it. Some are named "IDLE" then, others
+ * turn into a HID device that is no gamepad (2dc8:6013). "connecting": it has a controller, but the
+ * kernel has not made a gamepad of it. */
+static const char *adapter_state(const struct usbdev *u)
+{
+	if (is_idle(u))
+		return in_use(u) ? "dinput" : "idle";
+	if (u->ifnum >= 0)
+		return "xinput";
+	if (!u->hid)
+		return "unsupported";
+	return has_gamepad(u) ? "dinput" : raw_support(u->pid) ? "connecting" : "idle";
+}
+
+static int is_waiting(const struct usbdev *u)
+{
+	return !strcmp(adapter_state(u), "idle");
+}
+
+/* Log what becomes of the adapters. */
+static void adapter_log(const struct usbdev *u)
+{
+	static struct { char port[32]; int pid; const char *state; } tab[8];
+	static int next;
+	const char *state = adapter_state(u);
+	int i;
+
+	for (i = 0; i < 8; i++)
+		if (!strcmp(tab[i].port, u->port))
+			break;
+	if (i < 8 && tab[i].pid == (int)u->pid && !strcmp(tab[i].state, state))
+		return;
+	if (i == 8)
+		i = next++ % 8;
+	snprintf(tab[i].port, sizeof tab[i].port, "%s", u->port);
+	tab[i].pid = u->pid;
+	tab[i].state = state;
+	logmsg("adapter on USB %s: %04x:%04x, %s", u->port, u->vid, u->pid, state);
+}
+
+/* The kernel can fail to set up an adapter's HID interface when it is busy with its controller. Then
+ * nothing would ever come of it, so have it try again. */
+#define REPAIR_AFTER_MS 2500
+#define REPAIR_TRIES 5
+static void repair(const struct usbdev *u)
+{
+	static struct { int bus, dev, tries; int64_t next; } tab[8];
+	static int next;
+	char path[PATH_MAX], node[64];
+	int64_t now = now_ms();
+	int i, n, fd, bound, done = 0;
+
+	if (u->ifnum >= 0 || !u->hid || is_idle(u) || has_gamepad(u))
+		return;
+	for (i = 0; i < 8; i++)
+		if (tab[i].bus == u->bus && tab[i].dev == u->dev)
+			break;
+	if (i == 8) {
+		i = next++ % 8;
+		tab[i].bus = u->bus;
+		tab[i].dev = u->dev;
+		tab[i].tries = 0;
+		tab[i].next = now + REPAIR_AFTER_MS;
+	}
+	if (tab[i].tries >= REPAIR_TRIES || now < tab[i].next)
+		return;
+	snprintf(node, sizeof node, "/dev/bus/usb/%03d/%03d", u->bus, u->dev);
+	if ((fd = open_node(node, sysdev(u->path), "usb", O_RDWR)) < 0)
+		return;
+	for (n = 0; n < 8; n++) {
+		snprintf(path, sizeof path, "%.3000s/%s:1.%d", u->path, u->port, n);
+		if (sysnum(path, "bInterfaceClass", 16) != 3)
+			continue;
+		strcat(path, "/driver");
+		bound = !access(path, F_OK);
+		if (bound && !raw_support(u->pid))
+			continue;               /* as it should be without a controller */
+		if (bound)
+			driver_ioctl(fd, n, USBDEVFS_DISCONNECT);
+		driver_ioctl(fd, n, USBDEVFS_CONNECT);
+		done = 1;
+	}
+	close(fd);
+	tab[i].next = now + REPAIR_AFTER_MS;
+	tab[i].tries++;
+	if (done)
+		logmsg("adapter on USB %s: set up again by the kernel, %s", u->port,
+		       has_gamepad(u) ? "now it is a gamepad" : "still no gamepad");
+}
+
+/* Replace a virtual pad by one that looks different. The TV loses what it has not read yet when a pad
+ * goes away, and then takes a button for held forever. So release everything first, leave a gap in
+ * which the TV can notice, and start the new pad with nothing pressed. */
+static void swap_step(struct pad *p, int64_t now)
+{
+	char port[sizeof p->port];
+	int state[N_STATE], i;
+
+	if (now < p->swap_at)
+		return;
+	switch (p->swap) {
+	case SWAP_RELEASE:
+		strcpy(port, p->port);
+		pad_destroy(p);
+		strcpy(p->port, port);
+		p->swap = SWAP_GONE;
+		p->swap_at = now + SWAP_GONE_MS;
+		break;
+	case SWAP_GONE:
+		strcpy(port, p->port);
+		memcpy(state, p->state, sizeof state);
+		p->swap = SWAP_SETTLE;
+		p->swap_at = now + SWAP_SETTLE_MS;
+		if (pad_create(p, port, (p->usb >= 0 || p->raw_rumble) && opt_rumble))
+			p->dead = 1;    /* attach it again */
+		memcpy(p->state, state, sizeof state);
+		break;
+	case SWAP_SETTLE:
+		p->swap = 0;
+		for (i = 0; i < N_STATE; i++)   /* what is held now counts once it is released */
+			p->pad_wait[i] = i < A_X || i > A_RY;
+		pad_flush(p);
+		break;
+	}
 }
 
 static void scan(void)
@@ -1878,7 +2168,12 @@ static void scan(void)
 	n = scandir("/sys/bus/usb/devices", &ents, is_usb_dir, versionsort);
 	for (i = 0; i < n; free(ents[i++])) {
 		snprintf(path, sizeof path, "/sys/bus/usb/devices/%s", ents[i]->d_name);
-		if (!read_usbdev(path, &u) && is_ours(&u) && is_idle(&u) && !port_active(u.port)) {
+		if (!read_usbdev(path, &u) && is_ours(&u)) {
+			adapter_log(&u);
+			if (opt_dinput && !port_active(u.port))
+				repair(&u);
+		}
+		if (!read_usbdev(path, &u) && is_ours(&u) && !port_active(u.port) && is_waiting(&u)) {
 			idle_before(u.port, 1);
 			if (n_waiting < 8)
 				snprintf(waiting[n_waiting++], sizeof waiting[0], "%s", u.port);
@@ -1929,6 +2224,8 @@ static void on_signal(int sig)
 {
 	if (sig == SIGHUP)
 		reloading = 1;
+	else if (sig == SIGUSR1)
+		quiet = 1;
 	else
 		stopping = 1;
 }
@@ -1966,10 +2263,26 @@ static int keyboard_line(const char *s)
 
 static char front_app[128], home_app[128];      /* home_app: the one chosen instead of LG's */
 
+/* test_input() marks when it runs, with a time in the future while it waits. */
+static int test_running(void)
+{
+	struct stat st;
+	struct timespec t;
+	int64_t age;
+
+	if (stat(TEST_FILE, &st))
+		return 0;
+	clock_gettime(CLOCK_REALTIME, &t);
+	age = (t.tv_sec - st.st_mtim.tv_sec) * 1000LL + (t.tv_nsec - st.st_mtim.tv_nsec) / 1000000;
+	return age < 1500 && age > -5000;
+}
+
 static void home_update(void)
 {
-	set_open(&home_open, front_app[0] && (!strcmp(front_app, home_app) ||
+	set_open(&home_open, opt_home_remote && front_app[0] && (!strcmp(front_app, home_app) ||
 		 !strcmp(front_app, "com.webos.app.home")), "Home screen");
+	set_open(&app_open, identity->vendor == 0x057e && !strcmp(front_app, OWN_APP) && !test_running(),
+		 "app for this driver");
 }
 
 /* "appId":"the app in front" */
@@ -2014,7 +2327,10 @@ static int power_line(const char *s)
 	if (!strcmp(tv_state, "Active"))
 		power_on_check_at = 0;          /* it is on, whatever comes next */
 	if (strcmp(was, tv_state) && tv_state[0]) {
-		logmsg("the TV's power state is %s", tv_state);
+		if (strcmp(tv_state, "ScreenSaver") && strcmp(was, "ScreenSaver"))
+			history("the TV's power state is %s", tv_state);
+		else
+			logmsg("the TV's power state is %s", tv_state);
 		if (was[0] && !strcmp(tv_state, "Active"))
 			watch_again = 1;
 	}
@@ -2028,7 +2344,7 @@ static struct watch {
 	pid_t pid;
 	int64_t retry;
 	size_t len;
-	int complained;
+	int complained, tries;
 	char buf[4096];
 } watches[] = {
 	{ .call = "com.webos.service.ime/registerRemoteKeyboard", .args = "{\"subscribe\":true}",
@@ -2049,6 +2365,8 @@ static int watch_wanted(const struct watch *w)
 		return opt_keyboard;
 	if (w->line == power_line)
 		return 1;
+	if (w->line == front_line && identity->vendor == 0x057e)
+		return 1;
 	return opt_home_remote;
 }
 
@@ -2067,7 +2385,7 @@ static void watch_stop(struct watch *w)
  * ends together with the driver. */
 static void watch_start(struct watch *w)
 {
-	w->retry = now_ms() + 30000;
+	w->retry = now_ms() + (w->tries++ < 30 ? 3000 : 30000);        /* often while the TV starts */
 	w->pid = forkpty(&w->fd, NULL, NULL, NULL);
 	if (w->pid < 0) {
 		if (!w->complained++)
@@ -2146,7 +2464,7 @@ static void power_timers(int64_t now)
 		int slept = (gap - asleep) / 1000;
 		char irq[16] = "unknown";
 		sysread("/sys/power", "pm_wakeup_irq", irq, sizeof irq);
-		logmsg("the TV was suspended for %d s, the adapter %s wake it, woken by interrupt %s", slept,
+		history("the TV was suspended for %d s, the adapter %s wake it, woken by interrupt %s", slept,
 		       n_wakers ? "could" : "could not", irq);
 		luna("com.webos.service.tvpower/power/getPowerOnReason", "{}");
 		resumed_at = now;
@@ -2172,9 +2490,13 @@ static void power_timers(int64_t now)
 	}
 	if (power_on_at && now >= power_on_at) {
 		power_on_at = 0;
-		logmsg("controller turned on, TV is %s%s", tv_state[0] ? tv_state : "in an unknown state",
+		history("controller turned on, TV is %s%s", tv_state[0] ? tv_state : "in an unknown state",
 		       tv_changing ? " (changing)" : "");
-		if (tv_changing && now < power_on_until) {
+		if (turned_off_at && now - turned_off_at < 2 * RESTART_MS) {
+			restart_until = now + RESTART_MS;
+			restart_tries = RESTART_TRIES;
+			restart_next = now;
+		} else if (tv_changing && now < power_on_until) {
 			power_on_at = now + 1000;       /* on its way to standby, or on already? */
 		} else if (!strcmp(tv_state, "ScreenOff")) {
 			luna("com.webos.service.tvpower/power/turnOnScreen", "{}");
@@ -2183,6 +2505,15 @@ static void power_timers(int64_t now)
 			luna("com.webos.service.tvpower/power/powerOn", "{\"reason\":\"remoteKey\"}");
 			power_on_check_at = now + 3000;
 		}
+	}
+	if (restart_until && now >= restart_until)
+		restart_until = 0;
+	if (restart_until && restart_tries && now >= restart_next && tv_standby() && !tv_changing) {
+		history("quick restart: turning the TV on, %s", tv_state);
+		luna("com.webos.service.tvpower/power/powerOn", "{\"reason\":\"remoteKey\"}");
+		restart_tries--;
+		restart_next = now + 3000;
+		restart_until = now + RESTART_MS;
 	}
 	if (power_on_check_at && now >= power_on_check_at) {
 		power_on_check_at = 0;
@@ -2200,6 +2531,8 @@ static void power_timers(int64_t now)
 			logmsg("the TV is left on: %s", used ? "a controller is in use" : "it is off already");
 		} else {
 			logmsg("controller turned off by hand, turning the TV off");
+			turned_off_at = now;
+			restart_until = 0;
 			luna("com.webos.service.tvpower/power/powerOff", "{\"reason\":\"remoteKey\"}");
 			power_check_at = now + 5000;
 		}
@@ -2211,6 +2544,49 @@ static void power_timers(int64_t now)
 			power_key();
 		}
 	}
+}
+
+/* While the TV is in standby, note now and then for how long, to know afterwards when it lost power. */
+#define STANDBY_NOTE_MS 600000
+static void standby_note(int64_t now)
+{
+	static int64_t since, next;
+	char path[256];
+	int fd;
+
+	if (!tv_standby()) {
+		if (since && beside_options("standby", path, sizeof path))
+			unlink(path);
+		since = 0;
+		return;
+	}
+	if (!since)
+		since = now, next = now;
+	if (now < next || !beside_options("standby", path, sizeof path))
+		return;
+	next = now + STANDBY_NOTE_MS;
+	if ((fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644)) < 0)
+		return;
+	dprintf(fd, "%d\n", (int)((now - since) / 60000));
+	close(fd);
+}
+
+static void note_start(void)
+{
+	char path[256], b[16] = "";
+	struct timespec t;
+	int fd;
+
+	clock_gettime(CLOCK_BOOTTIME, &t);
+	history("8bitdo-driver %s started, %ld s after the TV", VERSION, (long)t.tv_sec);
+	if (!beside_options("standby", path, sizeof path) || (fd = open(path, O_RDONLY | O_CLOEXEC)) < 0)
+		return;
+	if (read(fd, b, sizeof b - 1) < 0) { }
+	close(fd);
+	unlink(path);
+	if (t.tv_sec < 600)
+		history("the TV had lost its power or restarted after %d to %d minutes of standby", atoi(b),
+			atoi(b) + STANDBY_NOTE_MS / 60000);
 }
 
 static int run(void)
@@ -2230,14 +2606,16 @@ static int run(void)
 	for (i = 0; i < MAX_PADS; i++) {
 		pads[i].player = i + 1;
 		pads[i].ufd = pads[i].usb = pads[i].evdev = pads[i].raw = -1;
+	ports_note();
 	}
 	signal(SIGTERM, on_signal);
 	signal(SIGINT, on_signal);
 	signal(SIGHUP, on_signal);
+	signal(SIGUSR1, on_signal);
 	signal(SIGPIPE, SIG_IGN);
 	signal(SIGCHLD, SIG_IGN);       /* reap open_app() children automatically */
 	uev = open_uevents();
-	logmsg("8bitdo-driver %s started", VERSION);
+	note_start();
 
 	while (!stopping) {
 		struct pollfd pfd[1 + N_WATCHES + 3 * MAX_PADS];
@@ -2248,6 +2626,10 @@ static int run(void)
 			reloading = 0;
 			reload();
 			next_scan = 0;
+		}
+		if (quiet) {
+			quiet = 0;
+			quiet_until = now + QUIET_MS;
 		}
 		if (now >= next_scan) {
 			scan();
@@ -2262,6 +2644,11 @@ static int run(void)
 			pfd[1 + 3 * MAX_PADS + i] = (struct pollfd){ .fd = w->fd, .events = POLLIN };
 		}
 		power_timers(now);
+		standby_note(now);
+		if (identity->vendor == 0x057e && !strcmp(front_app, OWN_APP)) {
+			home_update();          /* the controller test begins or ends */
+			timeout = timeout < 100 ? timeout : 100;
+		}
 		if (power_off_at)
 			timeout = 50;
 		if (watch_again) {
@@ -2282,6 +2669,10 @@ static int run(void)
 				raw_motors(p, now);
 			if (p->dead)
 				detach(p), p->dead = 0;
+			if (p->swap) {
+				swap_step(p, now);
+				timeout = timeout < 50 ? timeout : 50;
+			}
 			if (p->ufd >= 0 && p->expires && now >= p->expires)
 				pad_destroy(p);
 			if (p->remote_sent & RC_REPEATS) {
@@ -2405,7 +2796,7 @@ static int probe(void)
 			continue;
 		if (is_ours(&u)) {
 			found = 1;
-			if (is_idle(&u) && idle_grabbed(&u))
+			if (is_idle(&u) && in_use(&u))
 				verdict = "8BitDo adapter in HID (D-input) mode: in use by the driver", usable = 1;
 			else if (is_idle(&u))
 				verdict = "8BitDo adapter, IDLE: no controller connected to it";
@@ -2483,8 +2874,7 @@ static int status(void)
 		json_str(u.port);
 		printf(",\"id\":\"%04x:%04x\",\"product\":", u.vid, u.pid);
 		json_str(u.product);
-		printf(",\"state\":\"%s\"}", is_idle(&u) && !idle_grabbed(&u) ? "idle" : u.ifnum >= 0 ? "xinput" :
-		       u.hid ? "dinput" : "unsupported");
+		printf(",\"state\":\"%s\"}", adapter_state(&u));
 	}
 	if (n >= 0)
 		free(ents);
@@ -2591,6 +2981,20 @@ static int describe_pad(int fd, char *b, size_t len)
 			    steady(percent(fd, A_RX)), steady(percent(fd, A_RY)));
 }
 
+static void test_mark(int ms)
+{
+	struct timespec t[2];
+	int fd = open(TEST_FILE, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+
+	if (fd < 0)
+		return;
+	clock_gettime(CLOCK_REALTIME, &t[0]);
+	t[0].tv_sec += ms / 1000;
+	t[1] = t[0];
+	futimens(fd, t);
+	close(fd);
+}
+
 /* Print the state of the pads as JSON as soon as it is not the one with this key, or after a few
  * seconds. Called over and over, that shows input live. */
 static int test_input(const char *key)
@@ -2599,6 +3003,7 @@ static int test_input(const char *key)
 	int64_t end = now_ms() + 3000;
 	char b[4096], now[16];
 
+	test_mark(3000);
 	for (;;) {
 		uint32_t hash = 2166136261u;
 
@@ -2615,6 +3020,7 @@ static int test_input(const char *key)
 			break;
 		usleep(10000);
 	}
+	test_mark(0);
 	printf("{\"key\":\"%s\",\"pads\":[%s]}\n", now, b);
 	return 0;
 }
@@ -2842,7 +3248,6 @@ static void reload(void)
 {
 	static char buf[1024];          /* option values are not copied */
 	const char *file = getenv("OPTIONS_FILE");
-	const struct identity *was = identity;
 	int rumble = opt_rumble, fd = file ? open(file, O_RDONLY | O_CLOEXEC) : -1, argc = 0, i;
 	char *argv[64], *t;
 	ssize_t n;
@@ -2858,23 +3263,24 @@ static void reload(void)
 		logmsg("invalid options in %s", file);
 	for (i = 0; i < MAX_PADS; i++) {
 		struct pad *p = &pads[i];
-		char port[sizeof p->port];
-		int64_t expires = p->expires;
 
 		p->mapped = 0;
-		if (p->ufd < 0)
+		if (p->ufd < 0)         /* also one that is just being replaced */
 			continue;
-		if (identity == was && !opt_rumble == !rumble) {
+		if (p->swap != SWAP_RELEASE && identity == p->id && !opt_rumble == !rumble) {
 			pad_flush(p);   /* what is held now gets its new meaning */
 			continue;
 		}
-		strcpy(port, p->port);
-		pad_destroy(p);
-		if (pad_create(p, port, (p->usb >= 0 || p->raw_rumble) && opt_rumble))
-			p->dead = 1;    /* attach it again */
-		p->expires = expires;
+		if (p->expires) {       /* its controller is off */
+			pad_destroy(p);
+			continue;
+		}
+		p->swap = SWAP_RELEASE;
+		p->swap_at = now_ms() + SWAP_RELEASE_MS;
+		pad_flush(p);
 	}
 	logmsg("options changed");
+	home_update();
 }
 
 int main(int argc, char **argv)

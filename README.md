@@ -46,7 +46,7 @@ An LG firmware update can remove root, and the driver with it.
 
 ## Settings app
 
-**[Download version 1.12.4](https://github.com/nickcst/LG-WebOS-8bitdo-Driver/raw/main/dist/8bitdo-driver-1.12.4.ipk)** (.ipk)
+**[Download version 1.15.1](https://github.com/nickcst/LG-WebOS-8bitdo-Driver/raw/main/dist/8bitdo-driver-1.15.1.ipk)** (.ipk)
 
 ![The settings app](docs/app.png)
 
@@ -65,6 +65,12 @@ you choose "Remove driver" in the app or run `uninstall.sh`.
 
 ![The controller test](docs/test.png)
 
+**Nintendo Switch type:** the browser that runs many TV apps does not see emulated Nintendo controllers, so pick an Xbox
+or PlayStation type if an app does not react. In this app, the controller acts as the TV remote instead.
+
+**Controller mode** leads you step by step from X-input to D-input mode or back, and **Turn the controller off** shows
+how to do that. While these are open, the TV stays on even if the controller normally turns it off.
+
 **L4, R4 and paddles:** in the button layout, choose the button and press it when asked. In
 X-input mode the controller usually turns these into standard buttons itself, so the TV cannot tell
 them apart. They are separate in D-input mode: turn the controller off, then hold B while turning it on
@@ -74,6 +80,21 @@ controllers go back to X-input the next time they are turned on).
 **On-screen keyboard:** LG's keyboard ignores controllers. While it is open, the driver turns the D-pad or
 left stick, A and B into the remote's arrows, OK and Back. If that does not happen in some app, assign
 "TV remote on/off" to a button in the layout and switch by hand.
+
+### Which TVs
+
+The TV has to be rooted, with Homebrew Channel. That is not possible on every model and firmware.
+
+| webOS | Year | |
+|---|---|---|
+| 25 | 2025 | Confirmed on a TV (55QNED85A6C) |
+| 6, 22, 23, 24 | 2021–2024 | Should work, not tried on a TV |
+| 3, 4, 5 | 2016–2020 | Should work from 1.15.0 on. Tested with Linux 4.4 and with the app in Chromium 38 and 53, not on a TV |
+| 1, 2 | 2014–2015 | Unknown |
+| 26 | 2026 | The app is blocked; the driver can be tried from a computer |
+
+Turning the TV on and off, Home and the on-screen keyboard rely on services of the TV that can differ between versions.
+If one of them does nothing on yours, the controller itself still works.
 
 ## Options
 

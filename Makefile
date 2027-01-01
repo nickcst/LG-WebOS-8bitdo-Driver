@@ -1,7 +1,7 @@
 # Cross-compiles static binaries with zig (pip install ziglang, or a zig on the PATH).
 ZIG     ?= $(shell command -v zig >/dev/null 2>&1 && echo zig || echo python3 -m ziglang)
 ARES_PACKAGE ?= npx -y -p @webos-tools/cli@3.2.6 ares-package
-VERSION ?= 1.12.4
+VERSION ?= 1.15.1
 CFLAGS   = -std=gnu11 -O2 -Wall -Wextra -Wno-gnu-variable-sized-type-not-at-end -static -s -DVERSION='"$(VERSION)"'
 
 all: bin/8bitdo-driver-armv7 bin/8bitdo-driver-aarch64
@@ -26,6 +26,7 @@ $(IPK): all $(APPFILES)
 	cp -r install.sh uninstall.sh 8bitdo-start bin build/app/driver/
 	sed -i.bak 's/"version": "0.0.0"/"version": "$(VERSION)"/' build/app/appinfo.json
 	echo 'var BUNDLED_VERSION = "$(VERSION)";' > build/app/version.js
+	node -p '"var OLD_CSS = " + JSON.stringify(fs.readFileSync("app/style.css", "utf8")) + ";"' >> build/app/version.js
 	rm build/app/*.bak
 	$(ARES_PACKAGE) --no-minify -o build/ipk build/app
 	rm -f dist/*.ipk

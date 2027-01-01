@@ -50,9 +50,10 @@ const check = (ok, what) => { console.log((ok ? 'ok    ' : 'FAIL  ') + what); if
     if (/\/uninstall\.sh/.test(command)) { fs.rmSync(dir, { recursive: true }); fs.mkdirSync(dir); return { returnValue: true, stdoutString: '' }; }
     const r = spawnSync('sh', ['-c', command.split('/var/lib/webosbrew/8bitdo').join(dir)], { encoding: 'utf8' });
     if (r.status) return { returnValue: false, errorText: 'exit ' + r.status, stdoutString: r.stdout, stderrString: r.stderr };
-    if (/8bitdo-start status/.test(command) && /"driver"/.test(r.stdout)) {
+    if (/8bitdo-start quiet/.test(command)) tv.quiet = true;
+    if (/8bitdo-start (status|quiet)/.test(command) && /"driver"/.test(r.stdout)) {
       const s = JSON.parse(r.stdout);           // throws if the real output is not JSON
-      Object.assign(s.driver, { running: true, adapters: [{ port: '1-1', id: '2dc8:310a', product: 'x', state: tv.state }] });
+      Object.assign(s.driver, { running: true, adapters: [{ port: '1-1', id: '2dc8:310a', product: 'x', state: tv.state }].concat(tv.second || []) });
       if (tv.version) s.driver.version = tv.version;
       r.stdout = JSON.stringify(s);
     }
@@ -66,7 +67,7 @@ const check = (ok, what) => { console.log((ok ? 'ok    ' : 'FAIL  ') + what); if
     };
     window.pad = null;
     window.close = () => { window.left = true; };
-    navigator.getGamepads = () => [null, window.pad];
+    navigator.getGamepads = () => [window.stalePad, window.pad];
   });
   const key = async (...names) => { for (const n of names) await page.keyboard.press(n); };
   const text = s => page.locator(s).innerText();
@@ -126,6 +127,7 @@ const check = (ok, what) => { console.log((ok ? 'ok    ' : 'FAIL  ') + what); if
   check(await waitText('.hint', 'No controller found'), 'test: says when no controller is there');
   tv.pads = [none()];
   check(await waitText('.hint', '0 of 17'), 'test: finds the controller');
+  check(/hold B .* 3 seconds/.test(await text('.leave')), 'test: tells how to close it');
   await press([0, 12], [100, -50, 0, 0]);
   check(await page.evaluate(() => document.querySelectorAll('.chip.on').length === 2 && document.querySelector('.test-art [data-b="0"]').classList.contains('on')) &&
     (await text('.stick-test:first-child span')) === '100, -50', 'test: shows buttons and sticks');
@@ -147,7 +149,10 @@ const check = (ok, what) => { console.log((ok ? 'ok    ' : 'FAIL  ') + what); if
     window.pad = { mapping: 'standard', buttons: b, axes: [0, 0, 0, 0] }; });
   await page.waitForTimeout(500);
   check(await page.locator('.chip.on').count() === 1, 'test: works with the browser\'s gamepad');
-  await page.waitForTimeout(1500);
+  await page.waitForTimeout(1000);
+  check(/Keep holding to close: 2/.test(await text('.leave')), 'test: counts down while B is held');
+  await shot('test-leave');
+  await page.waitForTimeout(1700);
   check(!(await page.locator('#dialog').isVisible()), 'test: holding B leaves');
   await page.keyboard.press('Escape');         // the TV's version of the same B, still held
   await page.waitForTimeout(100);
@@ -173,6 +178,12 @@ const check = (ok, what) => { console.log((ok ? 'ok    ' : 'FAIL  ') + what); if
   check(await waitText('.box h2', 'Button layout'), 'menu: A opens');
   await tap(1);
   check(!(await page.locator('#dialog').isVisible()), 'menu: B goes back');
+  await page.evaluate(() => { const pad = (i, t) => { const b = Array.from({ length: 17 }, () => ({ pressed: false, value: 0 }));
+    if (i >= 0) b[i] = { pressed: true, value: 1 }; return { mapping: 'standard', connected: true, timestamp: t, buttons: b, axes: [0, 0, 0, 0] }; };
+    window.stalePad = pad(13, 1); window.pad = pad(-1, 2); });
+  { const before = await focused(); await page.waitForTimeout(900);
+    check(await focused() === before, 'menu: a replaced controller with a stuck button is ignored'); }
+  await page.evaluate(() => { window.stalePad = null; });
   await page.evaluate(() => { window.pad = null; }); await page.waitForTimeout(400);
 
 
@@ -253,9 +264,34 @@ const check = (ok, what) => { console.log((ok ? 'ok    ' : 'FAIL  ') + what); if
 
   await row('Controller mode');
   check(/X-input/.test(await focused()), 'shows the controller\u2019s mode');
-  tv.state = 'dinput';
-  check(await waitText('.focus em', 'D-input'), 'and when it changes');
   await key('Enter'); await shot('mode'); await key('Enter');
+  check(await waitText('.box h2', '1. Turn the controller off') && tv.quiet !== undefined, 'leads to D-input mode: off');
+  await page.waitForTimeout(1500); await shot('mode-off');
+  check(await page.locator('.box h2', { hasText: '1. Turn' }).isVisible(), 'waits for the controller');
+  tv.state = 'idle';
+  check(await waitText('.box h2', '2. Hold B'), 'then on');
+  await shot('mode-on');
+  await page.keyboard.press('Escape');
+  check(await page.locator('.box h2', { hasText: '2. Hold B' }).isVisible(), 'the held B does not cancel');
+  tv.state = 'connecting';
+  check(await waitText('.row em', 'Connecting'), 'a controller that is being connected is not off');
+  tv.state = 'xinput';
+  check(await waitText('.box h2', 'started in X-input'), 'tells when it did not work');
+  await shot('mode-wrong'); await key('Enter');
+  tv.second = [{ port: '4-1', id: '2dc8:310b', product: 'y', state: 'xinput' }];       // somebody else's
+  await key('Enter'); await row('Controller mode'); await page.waitForTimeout(4500);
+  await key('Enter', 'Enter');
+  await waitText('.box h2', '1. Turn'); await page.waitForTimeout(1500); tv.state = 'idle';
+  await waitText('.box h2', '2. Hold B'); tv.state = 'dinput';
+  check(await waitText('.box h2', 'Done: D-input'), 'and when it did, with a second controller');
+  tv.second = null;
+  await key('Enter');
+  check(await waitText('.focus em', 'D-input'), 'shows the new mode');
+  await row('Turn the controller off'); await key('Enter');
+  await page.waitForTimeout(1500); await shot('off');
+  tv.state = 'idle';
+  check(await waitText('#toast', 'The controller is off') && !(await page.locator('#dialog').isVisible()), 'explains how to turn it off');
+  tv.state = 'dinput'; await page.waitForTimeout(4500);
   await row('Diagnostics'); await key('Enter');
   check(await waitText('.log', 'Log:'), 'diagnostics');
   await key('Enter');

@@ -105,6 +105,8 @@ h1 { font-size: 52px; font-weight: 700; line-height: 1.15; }
 .stick-test span { color: var(--soft); }
 .plot { position: relative; width: 150px; height: 150px; border-radius: 50%; background: var(--raised); margin: 0 auto 8px; }
 .plot i { position: absolute; left: 63px; top: 63px; width: 24px; height: 24px; border-radius: 50%; background: var(--accent); }
+.box .leave { font-weight: 600; color: var(--text, #fff); }
+.box .leave.on { color: var(--accent); }
 .box .hint { margin-top: 20px; min-height: 36px; font-size: 25px; }
 .box.test .actions { margin-top: 20px; }
 .box.test .btn { padding: 16px 36px; font-size: 28px; }

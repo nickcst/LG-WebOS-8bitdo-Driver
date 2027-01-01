@@ -63,7 +63,7 @@
   /* Run the installed 8bitdo-start with the given arguments. */
   function driver(args, done) {
     exec('for d in ' + DIRS + '; do [ -f $d/8bitdo-start ] || continue; ' +
-      'grep -q "^status)" $d/8bitdo-start || { echo \'{"old":true}\'; exit 0; }; ' +
+      'grep -q "^status" $d/8bitdo-start || { echo \'{"old":true}\'; exit 0; }; ' +
       'sh $d/8bitdo-start ' + args + '; exit $?; done; echo \'{"missing":true}\'', done);
   }
 
@@ -126,6 +126,7 @@
     $('status').lastElementChild.textContent = text;
   }
 
+  var hiddenAt = 0;
   var MODES = { xinput: 'X-input', dinput: 'D-input' }, modeRow;
 
   function showStatus() {
@@ -137,7 +138,8 @@
     if (!info.driver.running) status('warn', 'The driver is stopped');
     else if (ready) status('good', 'Controller connected');
     else if (!a.length) status('warn', 'Plug the adapter into the TV');
-    else if (a[0].state === 'idle') status('warn', 'Turn the controller on');
+    else if (a.some(function (x) { return x.state === 'connecting'; })) status('warn', 'Connecting the controller');
+    else if (a.some(function (x) { return x.state === 'idle'; })) status('warn', 'Turn the controller on');
     else status('warn', 'Switch the controller to X-input mode');
   }
 
@@ -319,19 +321,117 @@
     return it;
   }
 
-  /* X-input or D-input is chosen on the controller; nothing the TV could send changes it. */
+  /* X-input or D-input is chosen on the controller; nothing the TV could send changes it. So lead
+   * through it, and follow what the controller does. */
   function modeOf() {
     var it = actionRow('Controller mode', 'D-input is needed for L4, R4 and paddles.', function () {
-      var now = adapterMode();
-      message(now ? 'The controller is in ' + MODES[now] + ' mode' : 'No controller is connected',
-        'The mode is chosen on the controller, not on the TV. Turn the controller off, then hold B while you turn it on for ' +
-        'D-input, or X for X-input (Xpad). Do this off the charging dock. Many controllers go back to X-input ' +
-        'the next time they are turned on.');
+      var now = adapterMode(), list = [];
+      if (now !== 'dinput') list.push(['Switch to D-input', function () { switchOff('dinput'); }, true]);
+      if (now !== 'xinput') list.push(['Switch to X-input', function () { switchOff('xinput'); }, !list.length]);
+      list.push(['Close', closeDialog]);
+      buttons(openDialog(now ? 'The controller is in ' + MODES[now] + ' mode' : 'The controller is off',
+        'D-input has L4, R4 and the paddles as buttons of their own. X-input (Xpad) is what most controllers start in. ' +
+        'The mode is chosen while the controller is turned on; these steps show you how.'), list);
     }), value = el('em');
     it.el.insertBefore(value, it.el.lastElementChild);
-    it.draw = function () { value.textContent = MODES[adapterMode()] || 'Off'; };
+    it.draw = function () {
+      var a = info && info.driver ? info.driver.adapters : [];
+      value.textContent = MODES[adapterMode()] || (!a.length ? 'No adapter' :
+        a.some(function (x) { return x.state === 'connecting'; }) ? 'Connecting' : 'Off');
+    };
     it.draw();
     return it;
+  }
+
+  /* The USB ports with a connected controller, and its mode. */
+  function connected() {
+    var on = {};
+    (info && info.driver ? info.driver.adapters : []).forEach(function (a) {
+      if (a.state === 'xinput' || a.state === 'dinput') on[a.port] = a.state;
+    });
+    return on;
+  }
+
+  /* While dialog d is open, tell done() which controllers are connected, and keep their Home buttons
+   * from doing anything on the TV. Adapters change more than once, so only what stays counts. */
+  function follow(d, done) {
+    var timer, last;
+    d.stay = true;
+    d.box.insertBefore(el('div', 'pulse'), d.box.lastElementChild);
+    d.closed = function () { clearTimeout(timer); };
+    (function poll() {
+      driver('quiet', function (err, out) {
+        var on, r = null, text;
+        if (dialog !== d) return;
+        try { r = JSON.parse(out); } catch (e) { /* ask again */ }
+        if (r && r.driver) {
+          info = r;
+          showStatus();
+          on = connected();
+          text = JSON.stringify(on);
+          if (text === last) done(on);
+          last = text;
+        }
+        if (dialog === d) timer = setTimeout(poll, 700);
+      });
+    })();
+  }
+
+  /* One of the ports in a that is not in b, or, with modes, that has another mode there. */
+  function missing(a, b, modes) {
+    return Object.keys(a).filter(function (p) { return modes ? a[p] !== b[p] : !b[p]; })[0];
+  }
+
+  var STUCK_MS = 20000;
+  var HOLD_HOME = 'Hold its Home button for about 3 seconds, until its lights go out. ';
+
+  function switchOff(to) {
+    var d, before = connected();
+    if (!adapterMode()) { switchOn(to, {}); return; }
+    d = openDialog('1. Turn the controller off', HOLD_HOME + 'The TV stays on. ' +
+      'If this page does not change then, go on anyway: ' + (to === 'dinput' ? 'hold B and press Home.' : 'press Home.'));
+    buttons(d, [['Cancel', closeDialog]]);
+    follow(d, function (on) {
+      var port = missing(on, before, true);
+      if (port) switched(to, on[port]);         // already on again
+      else if (missing(before, on)) switchOn(to, on);
+    });
+  }
+
+  function switchOn(to, others) {       // others: controllers that were on already
+    var start = Date.now(), d = to === 'dinput' ?
+      openDialog('2. Hold B and press Home', 'Take the controller off its charging dock first. Keep holding B until this page changes.') :
+      openDialog('2. Press Home', 'Turn the controller on with Home alone, without holding another button.');
+    buttons(d, [['Cancel', closeDialog]]);
+    d.back = function () {};            // B is held on purpose
+    follow(d, function (on) {
+      var port = missing(on, others, true);
+      if (port) switched(to, on[port]);
+      else if (Date.now() - start > STUCK_MS) d.box.querySelector('p').textContent = 'The adapter does not see the controller. ' +
+        'If its lights are on, hold Home until they go out. Unplug the adapter, plug it in again, then ' +
+        (to === 'dinput' ? 'hold B and press Home.' : 'press Home.');
+      others = on;
+    });
+  }
+
+  function switched(to, mode) {
+    var ok = mode === to,
+      e = openDialog(ok ? 'Done: ' + MODES[to] + ' mode' : 'The controller started in ' + MODES[mode] + ' mode',
+        ok ? to === 'dinput' ? 'If it starts in X-input mode the next time you turn it on, do this again.' : '' :
+          to === 'dinput' ? 'Press and hold B first, then press Home, and keep holding B. If it never works, the controller and its ' +
+          'adapter may need an update from 8BitDo.' : 'Try again. Some controllers want you to hold X while you press Home.');
+    buttons(e, ok ? [['Close', closeDialog, true]] : [['Try again', function () { switchOff(to); }, true], ['Close', closeDialog]]);
+    e.back = function () {};
+    setTimeout(function () { e.back = closeDialog; }, 2500);
+  }
+
+  function offHelp() {
+    var d, before = connected();
+    if (!adapterMode()) { toast('The controller is off'); return; }
+    d = openDialog('Turn the controller off', HOLD_HOME + 'The TV stays on as long as this page is open. ' +
+      'If you do not use the controller, it turns itself off after a while, usually 15 minutes.');
+    buttons(d, [['Close', closeDialog, true]]);
+    follow(d, function (on) { if (missing(before, on)) { closeDialog(); toast('The controller is off'); } });
   }
 
   /* The name of a button on the emulated controller. */
@@ -379,6 +479,7 @@
     add(actionRow('Button layout', set.maps.length ? set.maps.length + (set.maps.length === 1 ? ' button' : ' buttons') + ' changed' :
       'Change any button, L4, R4 and paddles too, or use one for TV volume.', function () { layout(0); }));
     add(modeRow = modeOf());
+    add(actionRow('Turn the controller off', 'How to do it, with the TV staying on.', offHelp));
     group('TV');
     add(pickRow('Controller turns the TV on', 'Needs Quick Start+. Try \u201cAlso asleep\u201d if On does not work; not every TV allows it.',
       [[false, 'Off'], ['on', 'On'], ['asleep', 'Also asleep']], getter('powerOn'), setter('powerOn')));
@@ -637,16 +738,30 @@
 
   /* In the order of the Gamepad API, which the driver's "test" command shares. */
   var TEST_ORDER = ['a', 'b', 'x', 'y', 'lb', 'rb', 'lt', 'rt', 'back', 'start', 'l3', 'r3', 'up', 'down', 'left', 'right', 'guide'];
-  var HOLD_B_MS = 1500;
+  var HOLD_B_MS = 3000;
   /* Controller presses also arrive as remote-control keys, a little before or after their state. */
   var KEY_DELAY = 400, KEY_WINDOW = 900;
 
+  /* What ends the test when it is held: what the controller's B does, and whatever acts as B. Start if
+   * neither is a button that the test can see. */
+  function leaveButtons() {
+    var m = mapOf('b'), to = m < 0 ? usual('b') : set.maps[m].to, list = [];
+    if (TEST_ORDER.indexOf(to) >= 0) list.push(TEST_ORDER.indexOf(to));
+    if (to !== 'b' && (set.swap && mapOf('a') < 0 || set.maps.some(function (x) { return x.to === 'b'; }))) list.push(1);
+    return list.length ? list : [TEST_ORDER.indexOf('start')];
+  }
+
   function testController() {
     var d, left, right, grid, hint, sticks, chips = [], seen = {}, count = 0, timer, key = '0',
-      active = 0, heldA = true, heldB = 0, rumbling = false, pulled = [false, false], live = null, lastPads = 0;
+      active = 0, heldA = true, heldB = 0, rumbling = false, pulled = [false, false], live = null, lastPads = 0, leavers, leaveName, leaving;
     if (saveTimer || saving) { toast('Saving first'); setTimeout(function () { if (!dialog) testController(); }, 1500); return; }
     d = openDialog('Test controller', 'Press every button, move both sticks, and press A or pull LT or RT to feel the rumble.', true);
     d.box.classList.add('test');
+    leavers = leaveButtons();
+    leaveName = leavers[0] === TEST_ORDER.indexOf('start') && mapOf('b') >= 0 ? targetName('start') : 'B';
+    leaving = el('p', 'leave');
+    d.box.appendChild(leaving);
+    sayLeave(0);
     left = el('div', 'test-art');
     left.innerHTML = Controller.svg(set.pad);
     right = el('div');
@@ -681,8 +796,14 @@
     d.closed = function () { clearTimeout(timer); };
 
     function say(text) {
-      hint.textContent = text || count + ' of ' + chips.length + ' tested. Press Guide last: it still does what you set. Leave with Back on the remote, or hold ' +
-        targetName('b') + '.';
+      hint.textContent = text || count + ' of ' + chips.length + ' tested. Press Guide last: it still does what you set.';
+    }
+
+    function sayLeave(held) {
+      var text = held > 300 ? 'Keep holding to close: ' + Math.ceil((HOLD_B_MS - held) / 1000) :
+        'To close, hold ' + leaveName + ' on the controller for 3 seconds';
+      if (leaving.textContent !== text) leaving.textContent = text;
+      leaving.classList.toggle('on', held > 300);
     }
 
     function rumble(strong, weak) {
@@ -724,12 +845,13 @@
       });
       heldA = !!(pad && pad.buttons[0] && pad.buttons[0].pressed);
       if (any) active = Date.now();
-      if (pad && pad.buttons[1] && pad.buttons[1].pressed) {
+      if (pad && leavers.some(function (i) { return pad.buttons[i] && pad.buttons[i].pressed; })) {
         heldB = heldB || Date.now();
-        if (Date.now() - heldB > HOLD_B_MS) { closeDialog(); ignoreKeysUntil = Date.now() + 1000; }
+        if (Date.now() - heldB >= HOLD_B_MS) { closeDialog(); ignoreKeysUntil = Date.now() + 1000; return; }
       } else {
         heldB = 0;
       }
+      sayLeave(heldB ? Date.now() - heldB : 0);
     };
     /* The driver reports only changes, so time has to pass here for a held button. */
     d.tick = function () { if (live) d.input(live); };
@@ -777,7 +899,7 @@
     d.box.appendChild(log);
     d.scroll = log;
     buttons(d, [['Close', closeDialog, true]]);
-    exec('for d in ' + DIRS + '; do [ -x $d/8bitdo-driver ] && $d/8bitdo-driver probe; done; ' +
+    exec('for d in ' + DIRS + '; do [ -x $d/8bitdo-driver ] && $d/8bitdo-driver probe && echo && echo "History:" && tail -n 20 $d/history; done; ' +
       'echo; echo "Log:"; tail -n 40 /tmp/8bitdo-driver.log', function (err, out) {
       log.textContent = err ? err.text : out;
     });
@@ -850,7 +972,7 @@
 
   /* The TV turns controller buttons into remote-control keys, but not always. So the app also reads
    * the controller itself; whichever comes second for the same press is dropped. */
-  var ignoreKeysUntil = 0, last = {}, padHeld = {}, frameId = 0;
+  var ignoreKeysUntil = 0, last = {}, padHeld = {}, padRepeats = 0, frameId = 0;
   function fresh(k, source) {
     var l, now = Date.now();
     if (k === 27) k = 461;
@@ -867,7 +989,9 @@
       [13, down(0)], [461, down(1)]].forEach(function (n) {
       var k = n[0], again = padHeld[k] && now >= padHeld[k] && k < 41 && k > 36;
       if (!n[1]) { padHeld[k] = 0; return; }
-      if (padHeld[k] && !again) return;
+      if (!padHeld[k]) padRepeats = 0;
+      if (padHeld[k] && !again || padRepeats > 40) return;              // stuck?
+      if (again) padRepeats++;
       padHeld[k] = now + (again ? 130 : 400);
       if (dialog && dialog.input) return;               // the controller test
       if (fresh(k, 'pad')) pressed(k, k === 461, again);
@@ -882,7 +1006,8 @@
   function frame() {
     var list = navigator.getGamepads ? navigator.getGamepads() : [], pad = null, i;
     for (i = 0; i < list.length; i++)
-      if (list[i] && list[i].mapping === 'standard' && !pad) pad = list[i];
+      if (list[i] && list[i].connected !== false && list[i].mapping === 'standard' &&
+          (!pad || list[i].timestamp > pad.timestamp)) pad = list[i];     // not one that was replaced
     Controller.update($('art'), pad);
     if (dialog && dialog.input) {
       dialog.browserPad = !!pad;        // smoother than asking the driver, where the TV has it
@@ -896,13 +1021,17 @@
    * and Home needs those keys. So do not stay in the background: end, once nothing is under way. */
   function leave() {
     if (!document.hidden) return;
+    if (dialog && dialog.stay && Date.now() - hiddenAt < 20000) {     // the TV's own message about the controller?
+      setTimeout(leave, 1000);
+      return;
+    }
     if (saveTimer) { clearTimeout(saveTimer); commit(); }
     if (saving || busy) { setTimeout(leave, 300); return; }
     window.close();
   }
 
   document.addEventListener('visibilitychange', function () {
-    if (document.hidden) { cancelAnimationFrame(frameId); leave(); return; }
+    if (document.hidden) { hiddenAt = Date.now(); cancelAnimationFrame(frameId); leave(); return; }
     refresh();
     animate();
   });

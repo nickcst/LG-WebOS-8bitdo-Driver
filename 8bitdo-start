@@ -2,6 +2,8 @@
 # Control the installed driver:
 #   8bitdo-start start|stop|restart
 #   8bitdo-start status              state and options as JSON, for the settings app
+#   8bitdo-start quiet               the same, and for 10 s the Home button does nothing in the
+#                                    TV and turning the controller off leaves the TV on
 #   8bitdo-start test|rumble ...     for the controller test, see the driver's usage
 #   8bitdo-start set [options]       check, save and apply the driver's options
 DIR=$(cd "$(dirname "$0")" && pwd)
@@ -32,7 +34,8 @@ case "$1" in
 start) start ;;
 stop) stop ;;
 restart) stop; start ;;
-status)
+status|quiet)
+	[ "$1" = status ] || { running && kill -USR1 "$pid"; }
 	# shellcheck disable=SC2046
 	printf '{"options":"%s","driver":%s}\n' "$(cat "$DIR/options" 2>/dev/null)" \
 		"$("$DIR/8bitdo-driver" status $(cat "$DIR/options" 2>/dev/null))"
@@ -46,5 +49,5 @@ set)
 	echo "$*" > "$DIR/options.new" && mv "$DIR/options.new" "$DIR/options" || exit 1
 	if running; then kill -HUP "$pid"; else start; fi       # keeps the controller connected
 	;;
-*) echo "usage: $0 start|stop|restart|status|test|rumble|set [options]" >&2; exit 2 ;;
+*) echo "usage: $0 start|stop|restart|status|quiet|test|rumble|set [options]" >&2; exit 2 ;;
 esac
