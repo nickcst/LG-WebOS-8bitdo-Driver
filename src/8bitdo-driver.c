@@ -18,6 +18,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ftw.h>
 #include <limits.h>
 #include <poll.h>
 #include <pty.h>
@@ -85,6 +86,11 @@ static struct guide opt_guide, opt_guide_hold;
 static int opt_rumble = 100;    /* strength in percent, 0 = not offered to apps */
 static int opt_keyboard = 1;    /* act as the TV remote while the on-screen keyboard is open */
 static int opt_home_remote = 1; /* and while the Home screen is in front */
+/* and in these apps; remote 0: not in this one, although it is in all others */
+#define MAX_REMOTE_APPS 200
+static struct { const char *id; int remote; } remote_apps[MAX_REMOTE_APPS];
+static int n_remote_apps, opt_remote_all;
+static int opt_remote_auto = 1; /* and in apps that take no controller */
 static int opt_power_on, opt_power_off;        /* the TV follows the controller */
 static int opt_usb_wake;        /* the adapter may end the TV's sleep */
 static int opt_deadzone;        /* percent of the stick's travel */
@@ -836,7 +842,7 @@ static const uint16_t REMOTE_KEYS[N_REMOTE] = { KEY_UP, KEY_DOWN, KEY_LEFT, KEY_
  * except in its controller test. */
 #define OWN_APP "com.nickcst.eightbitdo"
 #define TEST_FILE "/tmp/8bitdo-driver.test"
-static int app_open, keyboard_open, home_open, remote_fd = -1, remote_repeats;
+static int app_open, chosen_open, keyboard_open, home_open, remote_fd = -1, remote_repeats;
 
 static int remote_open(void)
 {
@@ -940,7 +946,7 @@ static void remote_update(struct pad *p, int *out)
 	if (toggle && !p->toggle_held)
 		p->remote_toggled ^= 1;
 	p->toggle_held = toggle;
-	on = (keyboard_open || home_open || app_open) ^ p->remote_toggled;
+	on = (keyboard_open || home_open || app_open || chosen_open) ^ p->remote_toggled;
 	if (!on && !p->remote && !p->remote_sent) {
 		keys = 0;
 	} else {
@@ -2220,14 +2226,23 @@ static int open_uevents(void)
 
 /* ------------------------------------------------------------------ main loop */
 
+/* Wakes poll() up, also when the signal came just before it. */
+static int wake_pipe[2] = { -1, -1 };
+
 static void on_signal(int sig)
 {
+	int e = errno;
+
 	if (sig == SIGHUP)
 		reloading = 1;
 	else if (sig == SIGUSR1)
 		quiet = 1;
 	else
 		stopping = 1;
+	if (write(wake_pipe[1], "", 1) < 0) {
+		/* full: it wakes up anyway */
+	}
+	errno = e;
 }
 
 static void reload(void);
@@ -2277,8 +2292,248 @@ static int test_running(void)
 	return age < 1500 && age > -5000;
 }
 
+/* ---- Does an app take a controller? Its files tell: whatever reads one has to name it. */
+enum { APP_UNKNOWN, APP_PAD, APP_REMOTE };
+static const char *const APP_DIRS[] = { "/media/developer/apps/usr/palm/applications",
+	"/media/cryptofs/apps/usr/palm/applications", "/usr/palm/applications", "/mnt/otncabi/usr/palm/applications",
+	"/mnt/otycabi/usr/palm/applications", "/media/system/apps/usr/palm/applications" };
+static struct look {
+	char app[128];
+	time_t changed;         /* its appinfo.json */
+	int verdict;
+} looks[64];
+static int n_looks, look_fd = -1, look_slot;
+
+/* What the scan of an app's files has come across. */
+static int saw_pad, saw_unreadable;
+static long long code_size;
+static int native_app;
+
+static int ends_with(const char *s, const char *end)
+{
+	size_t n = strlen(s), m = strlen(end);
+	return n >= m && !strcasecmp(s + n - m, end);
+}
+
+static int look_file(const char *path, const struct stat *st, int type, struct FTW *ftw)
+{
+	static const char *const NATIVE[] = { "gamepad", "gamecontroller", "joystick", "/dev/input", "libsdl", "sdl_init",
+		"libinput", NULL };
+	static const char *const WEB[] = { "getgamepads", "gamepadconnected", NULL };
+	static char b[65536 + 32];
+	const char *const *w, *name = path + ftw->base;
+	int fd, n, i, keep = 0;
+
+	if (type != FTW_F)
+		return 0;
+	if ((fd = open(path, O_RDONLY | O_CLOEXEC)) < 0) {
+		saw_unreadable = 1;
+		return 0;
+	}
+	if ((ends_with(name, ".js") || ends_with(name, ".html") || ends_with(name, ".htm")) &&
+	    strncasecmp(name, "webOSTV", 7))
+		code_size += st->st_size;
+	while ((n = read(fd, b + keep, 65536)) > 0) {
+		n += keep;
+		for (i = keep; i < n; i++)
+			if (b[i] >= 'A' && b[i] <= 'Z')
+				b[i] += 'a' - 'A';
+		for (w = native_app ? NATIVE : WEB; *w; w++)
+			if (memmem(b, n, *w, strlen(*w))) {
+				saw_pad = 1;
+				close(fd);
+				return 1;
+			}
+		keep = n < 31 ? n : 31;         /* a word may be cut in two */
+		memmove(b, b + n - keep, keep);
+	}
+	if (n < 0)
+		saw_unreadable = 1;
+	close(fd);
+	return 0;
+}
+
+static int json_string(const char *json, const char *key, char *out, size_t len)
+{
+	char k[32];
+	const char *s;
+	size_t n = 0;
+
+	snprintf(k, sizeof k, "\"%s\"", key);
+	if (!(s = strstr(json, k)))
+		return 0;
+	s += strlen(k);
+	s += strspn(s, " \t\r\n:");
+	if (*s++ != '"')
+		return 0;
+	for (; *s && *s != '"' && n < len - 1; s++)
+		if (*s != '\\')
+			out[n++] = *s;
+	out[n] = 0;
+	return 1;
+}
+
+static int read_all(const char *path, char *b, size_t len)
+{
+	int fd = open(path, O_RDONLY | O_CLOEXEC), n = 0, r;
+
+	if (fd < 0)
+		return 0;
+	while ((size_t)n < len - 1 && (r = read(fd, b + n, len - 1 - n)) > 0)
+		n += r;
+	close(fd);
+	b[n] = 0;
+	return 1;
+}
+
+static int look_at_app(const char *dir, const char **why)
+{
+	static char b[65536];
+	char path[PATH_MAX], main[512], type[32] = "";
+
+	snprintf(path, sizeof path, "%s/appinfo.json", dir);
+	if (!read_all(path, b, sizeof b) || !json_string(b, "main", main, sizeof main)) {
+		*why = "its description cannot be read";
+		return APP_UNKNOWN;
+	}
+	json_string(b, "type", type, sizeof type);
+	native_app = !strncmp(type, "native", 6);
+	*why = "it comes from the internet";
+	if (strstr(main, "://"))
+		return APP_UNKNOWN;
+	snprintf(path, sizeof path, "%s/%s", dir, main);
+	if (!read_all(path, b, sizeof b)) {
+		*why = "its files cannot be read";
+		return APP_UNKNOWN;
+	}
+	if (native_app && memcmp(b, "\177ELF", 4) && memcmp(b, "#!", 2)) {
+		*why = "its program is not readable";   /* encrypted */
+		return APP_UNKNOWN;
+	}
+	if (!native_app && (strcasestr(b, "src=\"http") || strcasestr(b, "src='http") || strcasestr(b, "src=\"//") ||
+			    strcasestr(b, "url=http")))
+		return APP_UNKNOWN;
+	nftw(dir, look_file, 16, FTW_PHYS);
+	if (saw_pad) {
+		*why = "it has support for one";
+		return APP_PAD;
+	}
+	if (!native_app && code_size < 20000)   /* hardly more than a link to a web site */
+		return APP_UNKNOWN;
+	if (saw_unreadable) {
+		*why = "some of its files cannot be read";
+		return APP_UNKNOWN;
+	}
+	*why = "it has no support for one";
+	return APP_REMOTE;
+}
+
+static int find_app(const char *app, char *dir, size_t len, time_t *changed)
+{
+	char path[PATH_MAX];
+	struct stat st;
+	size_t i;
+
+	if (app[0] == '.' || strchr(app, '/'))
+		return 0;
+	for (i = 0; i < sizeof APP_DIRS / sizeof *APP_DIRS; i++) {
+		snprintf(dir, len, "%s/%s", APP_DIRS[i], app);
+		snprintf(path, sizeof path, "%.3000s/appinfo.json", dir);
+		if (!stat(path, &st)) {
+			*changed = st.st_mtime;
+			return 1;
+		}
+	}
+	return 0;
+}
+
+/* What is known about the app in front. Looking at its files takes a moment, so a child does it. */
+static int app_verdict(const char *app)
+{
+	static const char *const WHAT[] = { "cannot tell whether it takes a controller", "takes a controller",
+		"takes no controller" };
+	char dir[256];
+	const char *why;
+	time_t changed;
+	int i, p[2];
+	pid_t pid;
+
+	if (!find_app(app, dir, sizeof dir, &changed))
+		return APP_UNKNOWN;
+	for (i = 0; i < n_looks && strcmp(looks[i].app, app); i++)
+		;
+	if (i < n_looks && looks[i].changed == changed)
+		return looks[i].verdict;
+	if (look_fd >= 0)
+		return APP_UNKNOWN;             /* when the other one is done */
+	if (i == 64)
+		i = n_looks = 0;
+	if (pipe(p))
+		return APP_UNKNOWN;
+	if ((pid = fork()) < 0) {
+		close(p[0]);
+		close(p[1]);
+		return APP_UNKNOWN;
+	}
+	if (!pid) {
+		char c;
+		close(p[0]);
+		signal(SIGTERM, SIG_DFL);
+		signal(SIGINT, SIG_DFL);
+		alarm(30);
+		nice(10);
+		c = look_at_app(dir, &why);
+		logmsg("%s: %s, %s", app, WHAT[(int)c], why);
+		if (write(p[1], &c, 1) != 1)
+			_exit(1);
+		_exit(0);
+	}
+	close(p[1]);
+	fcntl(p[0], F_SETFD, FD_CLOEXEC);
+	fcntl(p[0], F_SETFL, O_NONBLOCK);
+	look_fd = p[0];
+	look_slot = i;
+	if (i == n_looks)
+		n_looks++;
+	snprintf(looks[i].app, sizeof looks[i].app, "%s", app);
+	looks[i].changed = changed;
+	looks[i].verdict = APP_UNKNOWN;
+	return APP_UNKNOWN;
+}
+
+static void home_update(void);
+
+static void look_read(void)
+{
+	char c;
+	int n = read(look_fd, &c, 1);
+
+	if (n < 0 && (errno == EAGAIN || errno == EINTR))
+		return;
+	close(look_fd);
+	look_fd = -1;
+	if (n == 1)
+		looks[look_slot].verdict = c;
+	home_update();
+}
+
+/* Does the user want the remote in the app in front? Home and the driver's own app have rules of their own. */
+static int wants_remote(void)
+{
+	int i;
+
+	if (!front_app[0] || !strcmp(front_app, OWN_APP) || !strcmp(front_app, home_app) ||
+	    !strcmp(front_app, "com.webos.app.home"))
+		return 0;
+	for (i = 0; i < n_remote_apps; i++)
+		if (!strcmp(remote_apps[i].id, front_app))
+			return remote_apps[i].remote;
+	return opt_remote_all || (opt_remote_auto && app_verdict(front_app) == APP_REMOTE);
+}
+
 static void home_update(void)
 {
+	set_open(&chosen_open, wants_remote(), "app that gets the remote");
 	set_open(&home_open, opt_home_remote && front_app[0] && (!strcmp(front_app, home_app) ||
 		 !strcmp(front_app, "com.webos.app.home")), "Home screen");
 	set_open(&app_open, identity->vendor == 0x057e && !strcmp(front_app, OWN_APP) && !test_running(),
@@ -2290,9 +2545,15 @@ static int front_line(const char *s)
 {
 	const char *f = s ? strstr(s, "\"appId\":\"") : NULL;
 
+	char was[sizeof front_app];
+	int i;
+
+	strcpy(was, front_app);
 	front_app[0] = 0;
 	if (f)
 		sscanf(f + 9, "%127[^\"]", front_app);
+	for (i = 0; i < MAX_PADS && strcmp(was, front_app); i++)
+		pads[i].remote_toggled = 0;     /* that was for the other app */
 	home_update();
 	return !s || f;
 }
@@ -2365,9 +2626,9 @@ static int watch_wanted(const struct watch *w)
 		return opt_keyboard;
 	if (w->line == power_line)
 		return 1;
-	if (w->line == front_line && identity->vendor == 0x057e)
+	if (w->line == front_line && (identity->vendor == 0x057e || n_remote_apps || opt_remote_all || opt_remote_auto))
 		return 1;
-	return opt_home_remote;
+	return opt_home_remote || opt_remote_all || opt_remote_auto;      /* which app is Home */
 }
 
 static void watch_stop(struct watch *w)
@@ -2608,6 +2869,11 @@ static int run(void)
 		pads[i].ufd = pads[i].usb = pads[i].evdev = pads[i].raw = -1;
 	ports_note();
 	}
+	if (!pipe(wake_pipe))
+		for (i = 0; i < 2; i++) {
+			fcntl(wake_pipe[i], F_SETFD, FD_CLOEXEC);
+			fcntl(wake_pipe[i], F_SETFL, O_NONBLOCK);
+		}
 	signal(SIGTERM, on_signal);
 	signal(SIGINT, on_signal);
 	signal(SIGHUP, on_signal);
@@ -2618,7 +2884,7 @@ static int run(void)
 	note_start();
 
 	while (!stopping) {
-		struct pollfd pfd[1 + N_WATCHES + 3 * MAX_PADS];
+		struct pollfd pfd[2 + N_WATCHES + 3 * MAX_PADS];
 		int64_t now = now_ms();
 		int timeout = SCAN_MS, n;
 
@@ -2642,6 +2908,10 @@ static int run(void)
 			else if (w->fd < 0 && now >= w->retry)
 				watch_start(w);
 			pfd[1 + 3 * MAX_PADS + i] = (struct pollfd){ .fd = w->fd, .events = POLLIN };
+		}
+		if (look_fd >= 0) {
+			look_read();
+			timeout = timeout < 100 ? timeout : 100;
 		}
 		power_timers(now);
 		standby_note(now);
@@ -2697,7 +2967,10 @@ static int run(void)
 						timeout = timeout < 10 ? timeout : 10;
 			}
 		}
-		n = poll(pfd, 1 + N_WATCHES + 3 * MAX_PADS, timeout);
+		pfd[1 + N_WATCHES + 3 * MAX_PADS] = (struct pollfd){ .fd = wake_pipe[0], .events = POLLIN };
+		n = poll(pfd, 2 + N_WATCHES + 3 * MAX_PADS, timeout);
+		while (read(wake_pipe[0], junk, sizeof junk) > 0)
+			;
 		if (n <= 0)
 			continue;
 		if (pfd[0].revents) {
@@ -3094,6 +3367,10 @@ static void usage(void)
 	      "  --power-off       turning the controller off by holding Home turns the TV off\n"
 	      "  --no-keyboard     do not act as the TV remote while the on-screen keyboard is open\n"
 	      "  --no-home-remote  nor while the Home screen is open\n"
+	      "  --no-remote-auto  nor in apps whose files show no support for controllers\n"
+	      "  --remote-app ID   act as the TV remote in this app, too; repeatable\n"
+	      "  --remote-all      act as the TV remote in every app\n"
+	      "  --pad-app ID      except in this one; repeatable\n"
 	      "  --no-dinput       leave adapters in D-input mode alone\n"
 	      "  --version\n", stderr);
 }
@@ -3188,6 +3465,8 @@ static int parse_options(int argc, char **argv)
 	verbose = opt_all = opt_swap = opt_deadzone = n_extra_ids = n_maps = 0;
 	remapped = 0;
 	opt_dinput = opt_keyboard = opt_home_remote = 1;
+	n_remote_apps = opt_remote_all = 0;
+	opt_remote_auto = 1;
 	opt_power_on = opt_power_off = opt_usb_wake = 0;
 	opt_rumble = 100;
 	opt_guide.kind = opt_guide_hold.kind = GUIDE_PASS;
@@ -3230,6 +3509,14 @@ static int parse_options(int argc, char **argv)
 			opt_keyboard = 0;
 		} else if (!strcmp(a, "--no-home-remote")) {
 			opt_home_remote = 0;
+		} else if (!strcmp(a, "--remote-all")) {
+			opt_remote_all = 1;
+		} else if (!strcmp(a, "--no-remote-auto")) {
+			opt_remote_auto = 0;
+		} else if ((!strcmp(a, "--remote-app") || !strcmp(a, "--pad-app")) && i + 1 < argc &&
+			   n_remote_apps < MAX_REMOTE_APPS) {
+			remote_apps[n_remote_apps].id = argv[++i];
+			remote_apps[n_remote_apps++].remote = a[2] == 'r';
 		} else if (!strcmp(a, "--id") && i + 1 < argc && n_extra_ids < MAX_EXTRA_IDS &&
 			   sscanf(argv[i + 1], "%4x:%4x", &extra_ids[n_extra_ids].vid,
 				  &extra_ids[n_extra_ids].pid) == 2) {
@@ -3246,10 +3533,10 @@ static int parse_options(int argc, char **argv)
  * adapters. The virtual pads are only replaced if they have to look different. */
 static void reload(void)
 {
-	static char buf[1024];          /* option values are not copied */
+	static char buf[32768];         /* option values are not copied */
 	const char *file = getenv("OPTIONS_FILE");
 	int rumble = opt_rumble, fd = file ? open(file, O_RDONLY | O_CLOEXEC) : -1, argc = 0, i;
-	char *argv[64], *t;
+	char *argv[600], *t;
 	ssize_t n;
 
 	if (fd < 0)
@@ -3257,7 +3544,7 @@ static void reload(void)
 	n = read(fd, buf, sizeof buf - 1);
 	close(fd);
 	buf[n > 0 ? n : 0] = 0;
-	for (t = strtok(buf, " \t\r\n"); t && argc < 64; t = strtok(NULL, " \t\r\n"))
+	for (t = strtok(buf, " \t\r\n"); t && argc < 600; t = strtok(NULL, " \t\r\n"))
 		argv[argc++] = t;
 	if (!parse_options(argc, argv))
 		logmsg("invalid options in %s", file);

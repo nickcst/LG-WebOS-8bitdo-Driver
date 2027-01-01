@@ -487,6 +487,7 @@
       [[false, 'Off'], [true, 'On']], getter('powerOff'), setter('powerOff')));
     add(pickRow('Remote control on Home', 'On the Home screen the controller acts like the TV remote, which always works there.',
       [[false, 'Off'], [true, 'On']], getter('homeRemote'), setter('homeRemote')));
+    add(remoteRow());
     group('Driver');
     add(actionRow('Diagnostics', 'What the TV sees, and the driver\u2019s log.', diagnostics));
     add(actionRow('Restart driver', 'Try this if the controller stops responding.', restart));
@@ -606,8 +607,9 @@
     return d;
   }
 
-  function chooseApp(chosen, back) {
-    var d = openDialog('Which app should open?', 'Loading the app list');
+  /* Loads the apps as [id, title] for loaded(); the dialog titled so is open meanwhile. */
+  function loadApps(title, back, loaded) {
+    var d = openDialog(title, 'Loading the app list');
     d.back = back;
     exec("luna-send -n 1 luna://com.webos.applicationManager/listApps '{}'", function (err, out) {
       var apps = [];
@@ -615,17 +617,67 @@
       try {
         apps = JSON.parse(out).apps.filter(function (a) {
           return a.visible !== false && a.title && /^[\w.-]+$/.test(a.id);
-        }).map(function (a) {
-          return [a.id, a.title, a.id === APP_ID ? 'This app' : ''];
-        });
+        }).map(function (a) { return [a.id, a.title]; });
       } catch (e) { /* reported below */ }
       if (!apps.length) { message('The app list could not be loaded', err ? err.text : ''); return; }
       apps.sort(function (a, b) { return a[1].toLowerCase() < b[1].toLowerCase() ? -1 : 1; });
+      loaded(apps);
+    });
+  }
+
+  function chooseApp(chosen, back) {
+    loadApps('Which app should open?', back, function (apps) {
+      apps = apps.map(function (a) { return [a[0], a[1], a[0] === APP_ID ? 'This app' : '']; });
       listDialog('Which app should open?', '', apps, 1, function (id, title) {
         store('title:' + id, title);
         chosen(id);
       }).back = back;
     });
+  }
+
+  /* In which apps the controller acts as the TV remote. set.apps holds those with a choice of their own. */
+  function remoteRow() {
+    var NAMES = { auto: 'Automatic', remote: 'Remote', pad: 'Controller' }, NEXT = { auto: 'remote', remote: 'pad', pad: 'auto' };
+    var title = 'Remote control in apps', it = actionRow(title, 'Automatic: in apps that do not support controllers.', function () {
+      loadApps(title, closeDialog, function (apps) {
+        var d, ids;
+        apps = apps.filter(function (a) { return a[0] !== APP_ID && a[0] !== 'com.webos.app.home'; });
+        apps.unshift(['', 'All other apps']);
+        ids = apps.map(function (a) { return a[0]; });
+        d = listDialog(title, 'If an app gets it wrong, press A on it to change it. Press B when you are done.',
+          apps.map(function (a) { return [a[0], a[1], ' ']; }), 4, function () {}, 0, true);
+        function own(id) { return id in set.apps ? set.apps[id] ? 'remote' : 'pad' : 'auto'; }
+        function draw() {
+          d.items.forEach(function (item, i) {
+            var v = ids[i] ? own(ids[i]) : set.remoteOther;
+            item.el.lastElementChild.textContent = ids[i] && v === 'auto' ? 'Like all others' : NAMES[v];
+            item.el.classList.toggle('changed', v !== 'auto');
+          });
+        }
+        d.items.forEach(function (item, i) {
+          item.enter = function () {
+            var id = ids[i], v;
+            if (!id) {
+              set.remoteOther = NEXT[set.remoteOther];
+            } else {
+              v = NEXT[own(id)];
+              if (v === 'auto') delete set.apps[id]; else set.apps[id] = v === 'remote';
+            }
+            draw();
+            it.draw();
+            save();
+          };
+        });
+        draw();
+      });
+    }), value = el('em');
+    it.el.insertBefore(value, it.el.lastElementChild);
+    it.draw = function () {
+      var n = Object.keys(set.apps).length;
+      value.textContent = NAMES[set.remoteOther] + (n ? ', ' + n + ' set' : '');
+    };
+    it.draw();
+    return it;
   }
 
   /* All buttons with what they do. */

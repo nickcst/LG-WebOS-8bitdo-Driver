@@ -760,6 +760,70 @@ static void test_repair(const char *bin)
 	ms(500);
 }
 
+static void app_files(const char *id, const char *info, const char *name, const char *code, int size)
+{
+	char p[256];
+	FILE *f;
+
+	snprintf(p, sizeof p, "mkdir -p /media/developer/apps/usr/palm/applications/%s", id);
+	system(p);
+	snprintf(p, sizeof p, "/media/developer/apps/usr/palm/applications/%s/appinfo.json", id);
+	f = fopen(p, "w");
+	fputs(info, f);
+	fclose(f);
+	snprintf(p, sizeof p, "/media/developer/apps/usr/palm/applications/%s/%s", id, name);
+	f = fopen(p, "w");
+	fprintf(f, "%s%*s", code, size, "");
+	fclose(f);
+}
+
+/* Apps are looked at to see whether they take a controller. */
+static void test_apps(const char *bin)
+{
+	static const struct { const char *id, *info, *name, *code; int size, remote; const char *what; } apps[] = {
+		{ "a.web", "{\"main\": \"index.html\", \"type\":\"web\"}", "index.html", "<script>onkeydown=1</script>", 70000, 1,
+		  "the remote for a web app without support for controllers" },
+		{ "a.webgame", "{\"main\":\"index.html\",\"type\":\"web\"}", "index.html", "navigator.getGamepads()", 70000, 0,
+		  "the controller for one with it" },
+		{ "a.native", "{\"type\":\"native\",\"main\":\"run\"}", "run", "\177ELF", 90000, 1, "the remote for a native app without" },
+		{ "a.moonlight", "{\"type\":\"native\",\"main\":\"run\"}", "run", "\177ELF SDL_GameControllerOpen", 90000, 0,
+		  "the controller for one with" },
+		{ "a.cloud", "{\"type\":\"web\",\"main\":\"https://play.example.com/\"}", "x.js", "", 70000, 0, "left alone: a web site" },
+		{ "a.link", "{\"type\":\"web\",\"main\":\"index.html\"}", "index.html", "<script>location='https://a.example'</script>", 0, 0,
+		  "or a link to one" },
+		{ "a.locked", "{\"type\":\"native\",\"main\":\"run\"}", "run", "scrambled", 90000, 0, "or a program that cannot be read" },
+	};
+	struct emu *e = plug(1, 0x2dc8, 0x310b, "8BitDo Ultimate 2 Wireless Controller", 0, 0x84, 0x05);
+	uint8_t none[20] = { 0, 20 }, a[20] = { 0, 20, 0, 0x10 };
+	char line[128];
+	pid_t drv;
+	unsigned i;
+	int st, rcu = plug_rcu(), fd;
+
+	for (i = 0; i < sizeof apps / sizeof *apps; i++)
+		app_files(apps[i].id, apps[i].info, apps[i].name, apps[i].code, apps[i].size);
+	drv = start(bin, "run", NULL);
+	CHECK(WAIT(e->awake, 8000), "controller is up");
+	report(e, none, 20);
+	ms(1000);
+	fd = open_pad(0);
+	for (i = 0; i < sizeof apps / sizeof *apps; i++) {
+		snprintf(line, sizeof line, "{\"appId\":\"%s\",\"returnValue\":true}", apps[i].id);
+		tell("/tmp/front", line);
+		ms(2000);
+		report(e, a, 20);
+		CHECK(WAIT(key(apps[i].remote ? rcu : fd, apps[i].remote ? KEY_ENTER : BTN_A), 3000) &&
+		      !key(apps[i].remote ? fd : rcu, apps[i].remote ? BTN_A : KEY_ENTER), "%s", apps[i].what);
+		report(e, none, 20);
+		ms(300);
+	}
+	close(fd);
+	kill(drv, SIGTERM);
+	waitpid(drv, &st, 0);
+	unplug(e);
+	ms(500);
+}
+
 /* The driver's own app can not see a Switch controller. */
 static void test_switch(const char *bin)
 {
@@ -805,6 +869,48 @@ static void test_switch(const char *bin)
 	ms(1500);
 	report(e, p_a, 20);
 	CHECK(WAIT(key(fd, BTN_A), 2000) && !key(rcu, KEY_ENTER), "and other apps get the controller");
+	report(e, none, 20);
+	int late = 0;
+	for (int k = 0; k < 60; k++) {
+		char b[2][96];
+		snprintf(b[0], 96, "--pad switch --no-home-remote%s\n", k & 1 ? "" : " --remote-app com.example.game");
+		FILE *o = fopen("/tmp/options", "w");
+		fputs(b[0], o);
+		fclose(o);
+		usleep(k % 20 * 150);
+		kill(drv, SIGHUP);
+		ms(150);
+		report(e, p_a, 20);
+		late += !WAIT(key(k & 1 ? fd : rcu, k & 1 ? BTN_A : KEY_ENTER), 500);
+		report(e, none, 20);
+		ms(20);
+	}
+	CHECK(!late, "changed settings count at once (%d were late)", late);
+	FILE *f = fopen("/tmp/options", "w");
+	fputs("--pad switch --no-home-remote --remote-app com.example.other --remote-app com.example.game\n", f);
+	fclose(f);
+	kill(drv, SIGHUP);
+	ms(1000);
+	report(e, p_a, 20);
+	CHECK(WAIT(key(rcu, KEY_ENTER), 3000) && !key(fd, BTN_A), "unless the user wants the remote there");
+	report(e, none, 20);
+	f = fopen("/tmp/options", "w");
+	fputs("--pad switch --no-home-remote --remote-all --pad-app com.example.game\n", f);
+	fclose(f);
+	kill(drv, SIGHUP);
+	ms(1000);
+	report(e, p_a, 20);
+	CHECK(WAIT(key(fd, BTN_A), 3000) && !key(rcu, KEY_ENTER), "or everywhere but there");
+	report(e, none, 20);
+	tell("/tmp/front", "{\"appId\":\"com.example.homecraft\",\"returnValue\":true}");
+	ms(1500);
+	report(e, p_a, 20);
+	CHECK(WAIT(key(rcu, KEY_ENTER), 3000) && !key(fd, BTN_A), "such as in this app");
+	report(e, none, 20);
+	tell("/tmp/front", "{\"appId\":\"com.webos.app.home\",\"returnValue\":true}");
+	ms(1500);
+	report(e, p_a, 20);
+	CHECK(WAIT(key(fd, BTN_A), 3000) && !key(rcu, KEY_ENTER), "Home keeps its own setting");
 	close(fd);
 	kill(drv, SIGTERM);
 	waitpid(drv, &st, 0);
@@ -867,7 +973,10 @@ int main(int argc, char **argv)
 			test_restart(argv[1]);
 			return finish();
 		}
-		test_tv(argv[1]);
+		if (!strcmp(argv[2], "apps"))
+			test_apps(argv[1]);
+		else
+			test_tv(argv[1]);
 		return finish();
 	}
 
