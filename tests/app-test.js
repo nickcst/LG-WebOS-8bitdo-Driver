@@ -67,7 +67,7 @@ const check = (ok, what) => { console.log((ok ? 'ok    ' : 'FAIL  ') + what); if
     };
     window.pad = null;
     window.close = () => { window.left = true; };
-    navigator.getGamepads = () => [null, window.pad];
+    navigator.getGamepads = () => [window.stalePad, window.pad];
   });
   const key = async (...names) => { for (const n of names) await page.keyboard.press(n); };
   const text = s => page.locator(s).innerText();
@@ -174,6 +174,12 @@ const check = (ok, what) => { console.log((ok ? 'ok    ' : 'FAIL  ') + what); if
   check(await waitText('.box h2', 'Button layout'), 'menu: A opens');
   await tap(1);
   check(!(await page.locator('#dialog').isVisible()), 'menu: B goes back');
+  await page.evaluate(() => { const pad = (i, t) => { const b = Array.from({ length: 17 }, () => ({ pressed: false, value: 0 }));
+    if (i >= 0) b[i] = { pressed: true, value: 1 }; return { mapping: 'standard', connected: true, timestamp: t, buttons: b, axes: [0, 0, 0, 0] }; };
+    window.stalePad = pad(13, 1); window.pad = pad(-1, 2); });
+  { const before = await focused(); await page.waitForTimeout(900);
+    check(await focused() === before, 'menu: a replaced controller with a stuck button is ignored'); }
+  await page.evaluate(() => { window.stalePad = null; });
   await page.evaluate(() => { window.pad = null; }); await page.waitForTimeout(400);
 
 

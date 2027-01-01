@@ -448,7 +448,9 @@ struct xfer {
 };
 
 struct pad {
-	int64_t create_at;      /* the virtual pad is being replaced; 0 = no */
+	const struct identity *id;      /* what the virtual pad looks like */
+	enum { SWAP_RELEASE = 1, SWAP_GONE, SWAP_SETTLE } swap;         /* it is being replaced; 0 = no */
+	int64_t swap_at;        /* time for the next step */
 	int player;
 	int ufd;                /* uinput, -1 if this slot is empty */
 	char port[32];
@@ -555,6 +557,7 @@ static int uinput_try(struct pad *p, int rumble)
 		return -1;
 	}
 	p->ufd = fd;
+	p->id = id;
 	p->rumble_ok = rumble;
 	return 0;
 }
@@ -577,7 +580,9 @@ static int pad_create(struct pad *p, const char *port, int rumble)
 	return 0;
 }
 
-#define REPLACE_MS 1500
+#define SWAP_RELEASE_MS 300
+#define SWAP_GONE_MS 1500
+#define SWAP_SETTLE_MS 500
 
 static void pad_destroy(struct pad *p)
 {
@@ -948,6 +953,12 @@ static void remote_repeat(struct pad *p, int64_t now)
 static char tv_state[32];       /* as the TV calls it, without spaces; "" = unknown */
 static int tv_changing;
 static int64_t resumed_at;      /* when the TV last came out of sleep */
+/* A controller that is back soon after the driver turned the TV off: a quick restart. The TV may still
+ * finish turning off, before or after it was told to turn on, so keep at it for a while. */
+#define RESTART_MS 10000        /* not longer: the remote may turn it off, too */
+#define RESTART_TRIES 3
+static int64_t turned_off_at, restart_until, restart_next;
+static int restart_tries;
 static int64_t power_on_at, power_on_until, power_on_check_at, power_off_at, power_check_at, power_release;        /* 0 = not due */
 
 static int tv_standby(void)
@@ -1090,6 +1101,7 @@ static void pad_flush(struct pad *p)
 {
 	struct event ev[N_STATE + 3];   /* trigger buttons and EV_SYN come on top */
 	int out[N_STATE], i, n = 0;
+	const struct identity *next = identity;
 
 	if (p->state[K_MODE] && !p->home_down) {
 		p->home_down = 1;
@@ -1106,8 +1118,11 @@ static void pad_flush(struct pad *p)
 		dead_zone(&out[A_RX], &out[A_RY]);
 	}
 	remote_update(p, out);
-	if (p->ufd < 0)                 /* being replaced; what is held then is sent afterwards */
+	if (p->ufd < 0)
 		return;
+	if (p->swap)
+		memset(out, 0, sizeof out);
+	identity = p->id;               /* until it is replaced, the codes of the old one */
 	memset(ev, 0, sizeof ev);
 	for (i = 0; i < N_STATE; i++) {
 		int trigger = i == A_Z || i == A_RZ;
@@ -1124,6 +1139,7 @@ static void pad_flush(struct pad *p)
 		ev[n].code = i < A_X ? key_code(i) : AXES[i - A_X];
 		ev[n++].value = i < A_X ? out[i] : axis_value(i, out[i]);
 	}
+	identity = next;
 	if (!n)
 		return;
 	n++;                            /* the zeroed event is EV_SYN/SYN_REPORT */
@@ -1746,7 +1762,6 @@ static void detach(struct pad *p)
 		power_off_at = now + 400;       /* unless it comes right back */
 	p->home_down = 0;
 	p->home_since = 0;
-	p->create_at = 0;
 	if (p->usb >= 0)
 		xinput_detach(p);
 	if (p->evdev >= 0)
@@ -1764,6 +1779,9 @@ static void detach(struct pad *p)
 	memset(p->spare, 0, sizeof p->spare);
 	p->guide_held = p->guide_sent = 0;      /* not a press: no action */
 	pad_flush(p);                   /* release everything */
+	if (p->swap && p->swap != SWAP_SETTLE)
+		pad_destroy(p);
+	p->swap = 0;
 	p->expires = now_ms() + GRACE_MS;
 }
 
@@ -1801,6 +1819,7 @@ static void attach(const struct usbdev *u, int evfd, const char *evname)
 	p->home_down = 0;
 	p->home_since = 0;
 	power_off_at = 0;
+	power_check_at = 0;     /* the TV may be on again by then, and is meant to be */
 	if (opt_power_on && (idle_before(u->port, 0) || went_away(u->port, -1))) {
 		power_on_at = now_ms() + (resumed_at && now_ms() - resumed_at < 15000 ? 0 : 300);
 		power_on_until = now_ms() + 15000;
@@ -1942,6 +1961,42 @@ static int is_waiting(const struct usbdev *u)
 	if (n >= 0)
 		free(ents);
 	return !found;
+}
+
+/* Replace a virtual pad by one that looks different. The TV loses what it has not read yet when a pad
+ * goes away, and then takes a button for held forever. So release everything first, leave a gap in
+ * which the TV can notice, and start the new pad with nothing pressed. */
+static void swap_step(struct pad *p, int64_t now)
+{
+	char port[sizeof p->port];
+	int state[N_STATE], i;
+
+	if (now < p->swap_at)
+		return;
+	switch (p->swap) {
+	case SWAP_RELEASE:
+		strcpy(port, p->port);
+		pad_destroy(p);
+		strcpy(p->port, port);
+		p->swap = SWAP_GONE;
+		p->swap_at = now + SWAP_GONE_MS;
+		break;
+	case SWAP_GONE:
+		strcpy(port, p->port);
+		memcpy(state, p->state, sizeof state);
+		p->swap = SWAP_SETTLE;
+		p->swap_at = now + SWAP_SETTLE_MS;
+		if (pad_create(p, port, (p->usb >= 0 || p->raw_rumble) && opt_rumble))
+			p->dead = 1;    /* attach it again */
+		memcpy(p->state, state, sizeof state);
+		break;
+	case SWAP_SETTLE:
+		p->swap = 0;
+		for (i = 0; i < N_STATE; i++)   /* what is held now counts once it is released */
+			p->pad_wait[i] = i < A_X || i > A_RY;
+		pad_flush(p);
+		break;
+	}
 }
 
 static void scan(void)
@@ -2256,7 +2311,11 @@ static void power_timers(int64_t now)
 		power_on_at = 0;
 		history("controller turned on, TV is %s%s", tv_state[0] ? tv_state : "in an unknown state",
 		       tv_changing ? " (changing)" : "");
-		if (tv_changing && now < power_on_until) {
+		if (turned_off_at && now - turned_off_at < 2 * RESTART_MS) {
+			restart_until = now + RESTART_MS;
+			restart_tries = RESTART_TRIES;
+			restart_next = now;
+		} else if (tv_changing && now < power_on_until) {
 			power_on_at = now + 1000;       /* on its way to standby, or on already? */
 		} else if (!strcmp(tv_state, "ScreenOff")) {
 			luna("com.webos.service.tvpower/power/turnOnScreen", "{}");
@@ -2265,6 +2324,15 @@ static void power_timers(int64_t now)
 			luna("com.webos.service.tvpower/power/powerOn", "{\"reason\":\"remoteKey\"}");
 			power_on_check_at = now + 3000;
 		}
+	}
+	if (restart_until && now >= restart_until)
+		restart_until = 0;
+	if (restart_until && restart_tries && now >= restart_next && tv_standby() && !tv_changing) {
+		history("quick restart: turning the TV on, %s", tv_state);
+		luna("com.webos.service.tvpower/power/powerOn", "{\"reason\":\"remoteKey\"}");
+		restart_tries--;
+		restart_next = now + 3000;
+		restart_until = now + RESTART_MS;
 	}
 	if (power_on_check_at && now >= power_on_check_at) {
 		power_on_check_at = 0;
@@ -2282,6 +2350,8 @@ static void power_timers(int64_t now)
 			logmsg("the TV is left on: %s", used ? "a controller is in use" : "it is off already");
 		} else {
 			logmsg("controller turned off by hand, turning the TV off");
+			turned_off_at = now;
+			restart_until = 0;
 			luna("com.webos.service.tvpower/power/powerOff", "{\"reason\":\"remoteKey\"}");
 			power_check_at = now + 5000;
 		}
@@ -2413,20 +2483,10 @@ static int run(void)
 				raw_motors(p, now);
 			if (p->dead)
 				detach(p), p->dead = 0;
-			if (p->create_at && now >= p->create_at) {
-				char port[sizeof p->port];
-				int state[N_STATE];
-				p->create_at = 0;
-				strcpy(port, p->port);
-				memcpy(state, p->state, sizeof state);
-				if (pad_create(p, port, (p->usb >= 0 || p->raw_rumble) && opt_rumble))
-					p->dead = 1;    /* attach it again */
-				memcpy(p->state, state, sizeof state);
-				if (!p->dead)
-					pad_flush(p);
+			if (p->swap) {
+				swap_step(p, now);
+				timeout = timeout < 50 ? timeout : 50;
 			}
-			if (p->create_at)
-				timeout = timeout < 100 ? timeout : 100;
 			if (p->ufd >= 0 && p->expires && now >= p->expires)
 				pad_destroy(p);
 			if (p->remote_sent & RC_REPEATS) {
@@ -2987,7 +3047,6 @@ static void reload(void)
 {
 	static char buf[1024];          /* option values are not copied */
 	const char *file = getenv("OPTIONS_FILE");
-	const struct identity *was = identity;
 	int rumble = opt_rumble, fd = file ? open(file, O_RDONLY | O_CLOEXEC) : -1, argc = 0, i;
 	char *argv[64], *t;
 	ssize_t n;
@@ -3003,24 +3062,21 @@ static void reload(void)
 		logmsg("invalid options in %s", file);
 	for (i = 0; i < MAX_PADS; i++) {
 		struct pad *p = &pads[i];
-		char port[sizeof p->port];
-		int64_t expires = p->expires;
 
 		p->mapped = 0;
 		if (p->ufd < 0)         /* also one that is just being replaced */
 			continue;
-		if (identity == was && !opt_rumble == !rumble) {
+		if (p->swap != SWAP_RELEASE && identity == p->id && !opt_rumble == !rumble) {
 			pad_flush(p);   /* what is held now gets its new meaning */
 			continue;
 		}
-		/* The TV may miss a pad that is replaced at once by one with the same device name, so
-		 * leave a gap. One whose controller is off needs no replacement. */
-		strcpy(port, p->port);
-		pad_destroy(p);
-		if (expires)
+		if (p->expires) {       /* its controller is off */
+			pad_destroy(p);
 			continue;
-		strcpy(p->port, port);
-		p->create_at = now_ms() + REPLACE_MS;
+		}
+		p->swap = SWAP_RELEASE;
+		p->swap_at = now_ms() + SWAP_RELEASE_MS;
+		pad_flush(p);
 	}
 	logmsg("options changed");
 }

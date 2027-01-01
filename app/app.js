@@ -942,7 +942,7 @@
 
   /* The TV turns controller buttons into remote-control keys, but not always. So the app also reads
    * the controller itself; whichever comes second for the same press is dropped. */
-  var ignoreKeysUntil = 0, last = {}, padHeld = {}, frameId = 0;
+  var ignoreKeysUntil = 0, last = {}, padHeld = {}, padRepeats = 0, frameId = 0;
   function fresh(k, source) {
     var l, now = Date.now();
     if (k === 27) k = 461;
@@ -959,7 +959,9 @@
       [13, down(0)], [461, down(1)]].forEach(function (n) {
       var k = n[0], again = padHeld[k] && now >= padHeld[k] && k < 41 && k > 36;
       if (!n[1]) { padHeld[k] = 0; return; }
-      if (padHeld[k] && !again) return;
+      if (!padHeld[k]) padRepeats = 0;
+      if (padHeld[k] && !again || padRepeats > 40) return;              // stuck?
+      if (again) padRepeats++;
       padHeld[k] = now + (again ? 130 : 400);
       if (dialog && dialog.input) return;               // the controller test
       if (fresh(k, 'pad')) pressed(k, k === 461, again);
@@ -974,7 +976,8 @@
   function frame() {
     var list = navigator.getGamepads ? navigator.getGamepads() : [], pad = null, i;
     for (i = 0; i < list.length; i++)
-      if (list[i] && list[i].mapping === 'standard' && !pad) pad = list[i];
+      if (list[i] && list[i].connected !== false && list[i].mapping === 'standard' &&
+          (!pad || list[i].timestamp > pad.timestamp)) pad = list[i];     // not one that was replaced
     Controller.update($('art'), pad);
     if (dialog && dialog.input) {
       dialog.browserPad = !!pad;        // smoother than asking the driver, where the TV has it

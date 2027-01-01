@@ -615,6 +615,7 @@ static void test_tv(const char *bin)
 	CHECK(WAIT(luna_calls("power/powerOn") == 3, 3000), "and on after two seconds");
 	tv_power("Active");
 	ms(1500);
+	ms(9500);                       /* no quick restart any more */
 	/* the remote turns the TV off, and its USB port loses power for a moment */
 	tv_power("Active Standby");
 	unplug(e);
@@ -683,6 +684,55 @@ static void test_tv(const char *bin)
 	close(rcu);
 }
 
+/* A controller that is turned off, and the TV with it, and right on again. */
+static void test_restart(const char *bin)
+{
+	static const uint8_t none[20] = { 0, 20 }, home[20] = { 0, 20, 0, 4 };
+	int rcu = plug_rcu(), st;
+	struct emu *e;
+	pid_t drv;
+
+	remove("/tmp/luna");
+	tv_power("Active");
+	drv = start(bin, "run", "--power-on --power-off");
+	e = plug(3, 0x2dc8, 0x310b, "8BitDo Ultimate 2 Wireless", 0, 0x81, 0x02);
+	WAIT(e->awake && npads() == 1, 6000);
+	report(e, none, 20);
+	ms(1500);
+	report(e, home, 20);
+	ms(2600);
+	unplug(e);
+	CHECK(WAIT(luna_calls("powerOff") == 1, 2000), "the TV is turned off by hand");
+	tv_power("Active Standby");
+	ms(1300);
+	e = plug(3, 0x2dc8, 0x310b, "8BitDo Ultimate 2 Wireless", 0, 0x81, 0x02);
+	CHECK(WAIT(luna_calls("power/powerOn") == 1, 3000), "and right on again");
+	tv_power("Active");
+	ms(1000);
+	tv_power("Active Standby");
+	CHECK(WAIT(luna_calls("power/powerOn") == 2, 5000), "once more if the TV only then finishes turning off");
+	tv_power("Active");
+	ms(5500);
+	CHECK(!count(rcu, KEY_POWER, 1), "and the TV, on again, is not turned off");
+
+	/* back before the TV even says that it turns off */
+	report(e, home, 20);
+	ms(2600);
+	unplug(e);
+	CHECK(WAIT(luna_calls("powerOff") == 2, 2000), "turned off again");
+	ms(1300);
+	e = plug(3, 0x2dc8, 0x310b, "8BitDo Ultimate 2 Wireless", 0, 0x81, 0x02);
+	WAIT(e->awake, 5000);
+	ms(1000);
+	tv_power("Active Standby");
+	CHECK(WAIT(luna_calls("power/powerOn") == 3, 3000), "a controller that is back before the TV is off turns it on, too");
+	tv_power("Active");
+	ms(5500);
+	CHECK(!count(rcu, KEY_POWER, 1) && luna_calls("power/powerOn") == 3, "and it stays on");
+	kill(drv, SIGTERM);
+	waitpid(drv, &st, 0);
+}
+
 /* What the driver remembers over a loss of power. */
 static void test_history(const char *bin)
 {
@@ -731,7 +781,11 @@ int main(int argc, char **argv)
 	if (argc < 2)
 		return 2;
 	if (argc > 2) {
-		test_history(argv[1]);
+		if (!strcmp(argv[2], "restart")) {
+			test_history(argv[1]);
+			test_restart(argv[1]);
+			return finish();
+		}
 		test_tv(argv[1]);
 		return finish();
 	}
@@ -1216,11 +1270,19 @@ int main(int argc, char **argv)
 	ms(100);
 	close(fd);
 	a->led = 99;
-	CHECK(OPTIONS("-v --pad ds4\n"), "controller type changed");
-	CHECK(WAIT(npads() == 0, 1000), "the old pad goes away first");
 	report(a, press, 20);
-	CHECK(WAIT(npads() == 1, 4000) && a->led == 99, "then it is replaced, the adapter stays attached");
 	fd = open_pad(0);
+	CHECK(WAIT(key(fd, BTN_X), 2000), "a button is held");
+	CHECK(OPTIONS("-v --pad ds4\n"), "while the controller type changes");
+	CHECK(WAIT(!key(fd, BTN_X), 250) && npads() == 1, "it is released before the old pad goes away");
+	close(fd);
+	CHECK(WAIT(npads() == 0, 1000), "which then does");
+	CHECK(WAIT(npads() == 1, 4000) && a->led == 99, "the pad is replaced, the adapter stays attached");
+	fd = open_pad(0);
+	ms(900);
+	CHECK(!key(fd, BTN_A), "the held button is not pressed on the new one");
+	report(a, none, 20);
+	ms(50);
 	CHECK(looks_like(fd, "Sony Interactive Entertainment Wireless Controller", 0x09cc, 255), "as the new type");
 	report(a, press, 20);
 	CHECK(WAIT(key(fd, BTN_A), 2000) && !key(fd, BTN_Y), "without the old assignments");
