@@ -3,7 +3,7 @@ var Options = (function () {
   'use strict';
 
   function defaults() {
-    return { pad: 'series', guide: 'pass', guideHold: 'pass', swap: false, deadzone: 0, rumble: 100, powerOn: false, powerOff: false, homeRemote: true, maps: [], other: [] };
+    return { pad: 'series', guide: 'pass', guideHold: 'pass', swap: false, deadzone: 0, rumble: 100, powerOn: false, powerOff: false, homeRemote: true, remoteOther: 'auto', apps: {}, maps: [], other: [] };
   }
 
   /* Options this app has no control for (--id, --all, ...) are kept as they are. */
@@ -21,6 +21,10 @@ var Options = (function () {
       case '--usb-wake': s.powerOn = 'asleep'; break;
       case '--power-off': s.powerOff = true; break;
       case '--no-home-remote': s.homeRemote = false; break;
+      case '--remote-all': s.remoteOther = 'remote'; break;
+      case '--no-remote-auto': s.remoteOther = 'pad'; break;
+      case '--remote-app': s.apps[w[++i]] = true; break;
+      case '--pad-app': s.apps[w[++i]] = false; break;
       case '--deadzone': s.deadzone = +w[++i]; break;
       case '--rumble': s.rumble = +w[++i]; break;
       case '--no-rumble': s.rumble = 0; break;
@@ -46,6 +50,8 @@ var Options = (function () {
     if (s.powerOn) w.push(s.powerOn === 'asleep' ? '--usb-wake' : '--power-on');
     if (s.powerOff) w.push('--power-off');
     if (!s.homeRemote) w.push('--no-home-remote');
+    if (s.remoteOther !== 'auto') w.push(s.remoteOther === 'remote' ? '--remote-all' : '--no-remote-auto');
+    Object.keys(s.apps).forEach(function (id) { w.push(s.apps[id] ? '--remote-app' : '--pad-app', id); });
     s.maps.forEach(function (m) { w.push('--map', m.from + ':' + m.to); });
     return w.concat(s.other).join(' ');
   }

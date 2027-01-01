@@ -46,7 +46,7 @@ An LG firmware update can remove root, and the driver with it.
 
 ## Settings app
 
-**[Download version 1.15.1](https://github.com/nickcst/LG-WebOS-8bitdo-Driver/raw/main/dist/8bitdo-driver-1.15.1.ipk)** (.ipk)
+**[Download version 1.16.0](https://github.com/nickcst/LG-WebOS-8bitdo-Driver/raw/main/dist/8bitdo-driver-1.16.0.ipk)** (.ipk)
 
 ![The settings app](docs/app.png)
 
@@ -80,6 +80,10 @@ controllers go back to X-input the next time they are turned on).
 **On-screen keyboard:** LG's keyboard ignores controllers. While it is open, the driver turns the D-pad or
 left stick, A and B into the remote's arrows, OK and Back. If that does not happen in some app, assign
 "TV remote on/off" to a button in the layout and switch by hand.
+
+**Apps that ignore controllers:** when an app opens, the driver looks through its files on the TV. If it can read them
+and finds no support for controllers, the D-pad or left stick, A and B act as the TV remote. Apps that load from the internet
+cannot be judged that way and keep the controller. If an app gets it wrong, change it under "Remote control in apps".
 
 ### Which TVs
 
@@ -115,6 +119,9 @@ They replace all options set before. Without `--`, an update keeps the current o
 | `--power-off` | Turning the controller off by holding Home turns the TV off. A controller that turns itself off does not |
 | `--no-keyboard` | Do not act as the TV remote while the on-screen keyboard is open |
 | `--no-home-remote` | Do not act as the TV remote on the Home screen, LG's or the one you chose instead |
+| `--no-remote-auto` | Do not act as the TV remote in apps whose files show no support for controllers |
+| `--remote-app ID` | Act as the TV remote in this app, too; repeatable |
+| `--remote-all`, `--pad-app ID` | Act as the TV remote in every app, except in these |
 | `--no-dinput` | Leave adapters in D-input mode alone |
 | `--id VID:PID` | Also handle this USB device (hex) |
 | `--all` | Handle Xbox 360-type pads of every vendor |
