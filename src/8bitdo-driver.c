@@ -500,6 +500,7 @@ struct pad {
 
 	/* the physical Guide button, which also turns the controller off */
 	int home_down;
+	int keep_tv, shortcut;          /* B was held together with Home; and some of it still is */
 	int64_t home_since, home_let_go;
 
 	/* D-input */
@@ -788,7 +789,7 @@ static void guide_update(struct pad *p, int *out)
 	int down = out[K_MODE];
 
 	out[K_MODE] = 0;
-	if (now < quiet_until) {
+	if (now < quiet_until || p->shortcut) {
 		p->guide_held = down;
 		p->guide_long = 1;      /* nor when it is released later */
 		p->guide_follow = 0;
@@ -1144,18 +1145,29 @@ static void wake_update(char (*ports)[32], int n)
 static void pad_flush(struct pad *p)
 {
 	struct event ev[N_STATE + 3];   /* trigger buttons and EV_SYN come on top */
-	int out[N_STATE], i, n = 0;
+	int out[N_STATE], i, b, n = 0;
 	const struct identity *next = identity;
 
 	if (p->state[K_MODE] && !p->home_down) {
 		p->home_down = 1;
 		p->home_since = now_ms();
+		p->keep_tv = 0;
 	} else if (!p->state[K_MODE] && p->home_down) {
 		p->home_down = 0;
 		p->home_let_go = now_ms();
 	}
+	/* Home and B: turn off the controller alone. Neither button does anything else then. */
+	if (opt_power_off && p->state[K_MODE] && p->state[K_B])
+		p->keep_tv = p->shortcut = 1;
+	else if (!p->state[K_MODE] && !p->state[K_B])
+		p->shortcut = 0;
+	b = p->state[K_B];
+	if (p->shortcut)
+		p->state[K_B] = 0;
 	assign_buttons(p, out);
-	if (opt_guide.kind != GUIDE_PASS || opt_guide_hold.kind != GUIDE_PASS || p->guide_held || now_ms() < quiet_until)
+	p->state[K_B] = b;
+	if (opt_guide.kind != GUIDE_PASS || opt_guide_hold.kind != GUIDE_PASS || p->guide_held || p->shortcut ||
+	    now_ms() < quiet_until)
 		guide_update(p, out);
 	if (opt_deadzone) {
 		dead_zone(&out[A_X], &out[A_Y]);
@@ -1862,6 +1874,8 @@ static void detach(struct pad *p)
 	went_away(p->port, by_hand);
 	if (by_hand && opt_power_off && now < quiet_until)
 		logmsg("the TV is left on, as the app asked");
+	else if (by_hand && opt_power_off && p->keep_tv)
+		logmsg("the TV is left on, as B was held, too");
 	else if (by_hand && opt_power_off && !stopping)
 		power_off_at = now + 400;       /* unless it comes right back */
 	p->home_down = 0;
@@ -3596,6 +3610,7 @@ static void usage(void)
 	      "  --power-on        turning a controller on turns the TV on, if its standby allows that\n"
 	      "  --usb-wake        the same, and let the adapter wake a TV that is fully asleep\n"
 	      "  --power-off       turning the controller off by holding Home turns the TV off\n"
+	      "                    (holding Home and B leaves it on)\n"
 	      "  --no-keyboard     do not act as the TV remote while the on-screen keyboard is open\n"
 	      "  --no-home-remote  nor while the Home screen is open\n"
 	      "  --no-remote-auto  nor in apps whose files show no support for controllers\n"

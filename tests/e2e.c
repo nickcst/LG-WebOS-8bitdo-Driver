@@ -616,6 +616,33 @@ static void test_tv(const char *bin)
 	WAIT(e->awake, 5000);
 	ms(7000);
 
+	/* Home and B: only the controller */
+	close(fd);
+	WAIT(npads() == 1, 3000);
+	fd = open_pad(0);
+	static const uint8_t home_b[20] = { 0, 20, 0, 0x24 }, only_b[20] = { 0, 20, 0, 0x20 };
+	report(e, home, 20);
+	CHECK(WAIT(key(fd, BTN_MODE), 2000), "Home alone is passed on");
+	report(e, home_b, 20);
+	CHECK(WAIT(!key(fd, BTN_MODE), 2000) && !key(fd, BTN_B), "but not together with B");
+	ms(2600);
+	report(e, only_b, 20);
+	ms(200);
+	CHECK(!key(fd, BTN_B), "nor is a B that is let go later");
+	unplug(e);
+	ms(2000);
+	CHECK(luna_calls("powerOff") == 1, "holding both leaves the TV on");
+	e = plug(3, 0x2dc8, 0x310b, "8BitDo Ultimate 2 Wireless", 0, 0x81, 0x02);
+	WAIT(e->awake, 5000);
+	ms(3000);
+	close(fd);
+	WAIT(npads() == 1, 3000);
+	fd = open_pad(0);
+	report(e, only_b, 20);
+	CHECK(WAIT(key(fd, BTN_B), 2000), "B works again");
+	report(e, none, 20);
+	ms(4500);
+
 	/* an adapter that does not show that it waits, and a quick hand */
 	report(e, home, 20);
 	ms(2600);

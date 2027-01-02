@@ -46,7 +46,7 @@ An LG firmware update can remove root, and the driver with it.
 
 ## Settings app
 
-**[Download version 1.17.2](https://github.com/nickcst/LG-WebOS-8bitdo-Driver/raw/main/dist/8bitdo-driver-1.17.2.ipk)** (.ipk)
+**[Download version 1.18.0](https://github.com/nickcst/LG-WebOS-8bitdo-Driver/raw/main/dist/8bitdo-driver-1.18.0.ipk)** (.ipk)
 
 ![The settings app](docs/app.png)
 
@@ -118,7 +118,7 @@ They replace all options set before. Without `--`, an update keeps the current o
 | `--rumble N` | Rumble strength in percent; 0 turns it off |
 | `--power-on` | Turning a controller on turns the TV on. Only possible while the TV's standby keeps the driver running and the USB port powered |
 | `--usb-wake` | The same, and let the adapter wake a TV that is fully asleep, if its USB port has power then. Only while no controller is connected, so that one going to sleep does not turn the TV on |
-| `--power-off` | Turning the controller off by holding Home turns the TV off. A controller that turns itself off does not |
+| `--power-off` | Turning the controller off by holding Home turns the TV off. A controller that turns itself off does not, and neither does holding B together with Home |
 | `--no-keyboard` | Do not act as the TV remote while the on-screen keyboard is open |
 | `--no-home-remote` | Do not act as the TV remote on the Home screen, LG's or the one you chose instead |
 | `--no-remote-auto` | Do not act as the TV remote in apps whose files show no support for controllers |
