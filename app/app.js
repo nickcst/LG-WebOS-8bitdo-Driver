@@ -951,7 +951,7 @@
     d.box.appendChild(log);
     d.scroll = log;
     buttons(d, [['Close', closeDialog, true]]);
-    exec('for d in ' + DIRS + '; do [ -x $d/8bitdo-driver ] && $d/8bitdo-driver probe && echo && echo "History:" && tail -n 20 $d/history; done; ' +
+    exec('for d in ' + DIRS + '; do [ -x $d/8bitdo-driver ] && $d/8bitdo-driver probe && echo && echo "History:" && tail -n 40 $d/history; done; ' +
       'echo; echo "Log:"; tail -n 40 /tmp/8bitdo-driver.log', function (err, out) {
       log.textContent = err ? err.text : out;
     });
