@@ -44,6 +44,7 @@ static int failures;
 struct emu {
 	uint16_t vid, pid;
 	const char *product;
+	int silent;
 	int hid;                /* 0, or which of hids[] */
 	uint8_t ep_in, ep_out;
 	int port, sock;
@@ -209,6 +210,8 @@ static void *emu_main(void *arg)
 				n = descriptor(e, setup, data);
 			else if (setup[0] == 0xc1 && setup[1] == 1 && !e->hid)
 				memset(data, 0, n = 20), e->caps++;
+			else if (setup[0] == 0x80 && !setup[1] && e->silent)
+				n = -1;
 			else if (setup[0] & 0x80)
 				memset(data, 0, n = 2);
 			if (n > len)
@@ -940,6 +943,49 @@ static void test_history(const char *bin)
 	unsetenv("OPTIONS_FILE");
 }
 
+/* Adapters are looked after while the TV is in standby. */
+static void test_care(const char *bin)
+{
+	static const uint8_t none[20] = { 0, 20 };
+	struct emu *e = plug(1, 0x2dc8, 0x301c, "IDLE", 1, 0x81, 0);
+	int st, before;
+	pid_t drv;
+
+	mkdir("/tmp/care", 0755);
+	setenv("OPTIONS_FILE", "/tmp/care/options", 1);
+	setenv("CARE_SPEED", "100", 1);         /* hours pass in no time */
+	tell("/tmp/care/options", "--power-on");
+	tv_power("Active");
+	drv = start(bin, "run", "--power-on");
+	ms(4000);
+	tv_power("Active Standby");
+	CHECK(WAIT(file_has("/tmp/care/history", "USB 1-2: the waiting adapter answers"), 9000), "asks a waiting adapter");
+	ms(7000);
+	CHECK(!file_has("/tmp/care/history", "resetting"), "leaves it alone as long as it does");
+	e->silent = 1;
+	CHECK(WAIT(file_has("/tmp/care/history", "USB 1-2: the waiting adapter does not answer"), 6000) &&
+	      WAIT(file_has("/tmp/care/history", "USB 1-2: resetting the adapter"), 8000), "resets one that does not");
+	e->silent = 0;
+	ms(1000);
+	unplug(e);
+	CHECK(WAIT(file_has("/tmp/care/history", "USB 1-2: the adapter is gone, TV is ActiveStandby"), 9000), "notices a missing one");
+	CHECK(WAIT(file_has("/tmp/care/history", "turning its power on was accepted"), 3000), "turns its port's power on");
+	ms(1000);
+	before = luna_calls("power/powerOn");
+	e = plug(1, 0x2dc8, 0x310b, "8BitDo Ultimate 2 Wireless Controller", 0, 0x84, 0x05);
+	CHECK(WAIT(e->awake, 8000), "it comes back with a controller");
+	report(e, none, 20);
+	CHECK(WAIT(luna_calls("power/powerOn") > before, 6000), "which turns the TV on");
+	CHECK(file_has("/tmp/care/history", "the adapter is back after"), "and that is noted");
+	kill(drv, SIGTERM);
+	waitpid(drv, &st, 0);
+	unplug(e);
+	unsetenv("OPTIONS_FILE");
+	unsetenv("CARE_SPEED");
+	tv_power("Active");
+	ms(500);
+}
+
 /* What the luna-send stand-in reports about the on-screen keyboard. */
 static void keyboard(const char *focus)
 {
@@ -976,7 +1022,7 @@ int main(int argc, char **argv)
 			return finish();
 		}
 		if (!strcmp(argv[2], "apps"))
-			test_apps(argv[1]);
+			test_apps(argv[1]), test_care(argv[1]);
 		else
 			test_tv(argv[1]);
 		return finish();
