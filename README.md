@@ -3,23 +3,39 @@
 Makes 8BitDo controllers work through their 2.4 GHz USB adapter on a **rooted** LG webOS TV.
 Written for a 55QNED85A6C.
 
-> **Status:** version 1.12.4 and its settings app, including rumble, are confirmed working on a 55QNED85A6C with an
-> 8BitDo adapter that shows up as `2dc8:301c` while idle. Other adapters and several players at once are only
-> tested with emulated adapters.
+> **Status:** in use on a 55QNED85A6C (webOS 25) with an 8BitDo Ultimate 2 Wireless, in X-input and D-input mode.
+> Turning the TV on with the controller works there soon after the TV was turned off. After a
+> whole night in standby it did not; 1.16.1 may fix that.
+> Other TVs, other controllers and several players at once are only tested with emulated adapters.
 
 It is one small static program: no Python, libraries or kernel modules needed on the TV. Apps see
 each controller as an Xbox Series X|S controller, or another type you choose. Up to four adapters work at once.
 
+![The settings app](docs/app.png)
+
 ## What you need
 
-- An LG webOS TV **rooted** with
-  [Homebrew Channel](https://github.com/webosbrew/webos-homebrew-channel), with its SSH server turned on.
-- The TV's IP address (in the TV's network settings) and its root SSH password.
+- An LG webOS TV **rooted** with [Homebrew Channel](https://github.com/webosbrew/webos-homebrew-channel), whose root
+  status has to be OK. See [Which TVs](#which-tvs).
 - An 8BitDo controller with its 2.4 GHz USB adapter.
-- A computer on the same network. On Windows, install [Git for Windows](https://git-scm.com/download/win)
-  and run the commands in **Git Bash**. On macOS and Linux, use the normal terminal.
 
-## Install
+## Install with the app
+
+1. **Uninstall any other 8BitDo driver or bridge** from the TV and reboot it. Two drivers fight over the adapter.
+2. Plug the adapter into the TV.
+3. Install **8BitDo Driver** on the TV, for example with [webOS Dev Manager](https://github.com/webosbrew/dev-manager-desktop):
+   **[Download version 1.18.0](https://github.com/nickcst/LG-WebOS-8bitdo-Driver/raw/main/dist/8bitdo-driver-1.18.0.ipk)** (.ipk)
+4. Open it and choose **Install driver**. Until then, use the TV's own remote.
+5. Set the controller to **2.4G** (not Bluetooth) and turn it on.
+
+The driver is inside the app, starts on every boot and keeps running when the app is closed. After an update of the app, open it
+once and accept the driver's update. On webOS 26 the app can not install the driver; use a computer.
+
+## Install from a computer
+
+You also need the TV's IP address (in the TV's network settings), Homebrew Channel's SSH server turned on, its root password,
+and a computer on the same network. On Windows, install [Git for Windows](https://git-scm.com/download/win)
+and run the commands in **Git Bash**. On macOS and Linux, use the normal terminal.
 
 1. **Uninstall any other 8BitDo driver or bridge** from the TV and reboot it. Two drivers fight over the adapter.
 2. Plug the adapter into the TV.
@@ -46,18 +62,14 @@ An LG firmware update can remove root, and the driver with it.
 
 ## Settings app
 
-**[Download version 1.18.0](https://github.com/nickcst/LG-WebOS-8bitdo-Driver/raw/main/dist/8bitdo-driver-1.18.0.ipk)** (.ipk)
-
-![The settings app](docs/app.png)
-
 The app sets which controller apps see, what every button does, and the options below. It also
-installs, updates and removes the driver. In the project folder on your computer, run:
+installs, updates and removes the driver. To install the app from a computer, run this in the project folder:
 
 ```sh
 sh install-app.sh root@<tv-ip>
 ```
 
-Then open **8BitDo Driver** on the TV. It needs webOS 25 or older: webOS 26 does not let apps use
+It needs webOS 25 or older: webOS 26 does not let apps use
 Homebrew Channel's root access. To remove the app, delete it like any other; the driver stays until
 you choose "Remove driver" in the app or run `uninstall.sh`.
 
