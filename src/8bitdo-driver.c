@@ -2074,7 +2074,10 @@ static void adapter_log(const struct usbdev *u)
 	snprintf(tab[i].port, sizeof tab[i].port, "%s", u->port);
 	tab[i].pid = u->pid;
 	tab[i].state = state;
-	logmsg("adapter on USB %s: %04x:%04x, %s", u->port, u->vid, u->pid, state);
+	if (tv_standby())
+		history("adapter on USB %s: %04x:%04x, %s", u->port, u->vid, u->pid, state);
+	else
+		logmsg("adapter on USB %s: %04x:%04x, %s", u->port, u->vid, u->pid, state);
 }
 
 /* The kernel can fail to set up an adapter's HID interface when it is busy with its controller. Then
@@ -2163,19 +2166,177 @@ static void swap_step(struct pad *p, int64_t now)
 	}
 }
 
+/* ---- Keeping the adapters alive while the TV is in standby. Some TVs leave them without power, or an
+ * adapter stops noticing its controller, after hours of it. The history tells which. */
+#define CARE_GONE_MS 5000       /* shorter: a controller was turned on or off */
+#define CARE_POWER_MS 60000     /* turn the port's power on this often while an adapter is missing */
+#define CARE_CHECK_MS 300000    /* see whether a waiting adapter answers, and reset it if not */
+static struct care {
+	char port[32];
+	int seen, reported, tries, silent, checked;
+	int64_t gone, next;
+} cares[8];
+
+static int usb_control(int fd, int type, int req, int value, int index, void *data, int len)
+{
+	struct usbdevfs_ctrltransfer c = { .bRequestType = type, .bRequest = req, .wValue = value, .wIndex = index,
+		.wLength = len, .timeout = 1000, .data = data };
+	return ioctl(fd, USBDEVFS_CONTROL, &c);
+}
+
+static int usb_open(const char *name)
+{
+	char dir[96], node[64];
+
+	snprintf(dir, sizeof dir, "/sys/bus/usb/devices/%.31s", name);
+	snprintf(node, sizeof node, "/dev/bus/usb/%03ld/%03ld", sysnum(dir, "busnum", 10), sysnum(dir, "devnum", 10));
+	return open_node(node, sysdev(dir), "care", O_RDWR);
+}
+
+/* Turn on the power of the hub port that an adapter was on. */
+static void care_power(struct care *c)
+{
+	char hub[32], *end;
+	uint8_t st[4] = { 0 };
+	int fd, port, ok, got;
+
+	snprintf(hub, sizeof hub, "%s", c->port);
+	if (!(end = strrchr(hub, '.')) && !(end = strchr(hub, '-')))
+		return;
+	port = atoi(end + 1);
+	if (*end == '-')
+		snprintf(hub, sizeof hub, "usb%d", atoi(c->port));
+	else
+		*end = 0;
+	if ((fd = usb_open(hub)) < 0) {
+		if (!c->tries++)
+			history("USB %s: its hub is gone, too", c->port);
+		return;
+	}
+	got = usb_control(fd, 0xa3, 0, 0, port, st, 4) == 4;    /* get port status */
+	ok = usb_control(fd, 0x23, 3, 8, port, NULL, 0) >= 0;   /* set port power */
+	close(fd);
+	if (!c->tries++)
+		history("USB %s: port status %02x%02x%s, turning its power on %s", c->port, st[1], st[0],
+			got ? "" : " (unknown)", ok ? "was accepted" : "failed");
+}
+
+/* Do not let the kernel suspend the adapter or the hubs it is on. */
+static void care_awake(const char *port)
+{
+	char link[96], path[PATH_MAX], file[PATH_MAX + 16], value[16], *slash;
+
+	snprintf(link, sizeof link, "/sys/bus/usb/devices/%.31s", port);
+	if (!realpath(link, path))
+		return;
+	while ((slash = strrchr(path, '/')) && !strncmp(path, "/sys/devices/", 13)) {
+		snprintf(file, sizeof file, "%s/power/control", path);
+		if (!sysread(path, "power/control", value, sizeof value) && !strcmp(value, "auto"))
+			wake_write(file, "on");
+		*slash = 0;
+	}
+}
+
+static void care_check(struct care *c)
+{
+	uint8_t st[2];
+	int fd = usb_open(c->port), ok;
+
+	if (fd < 0)
+		return;
+	ok = usb_control(fd, 0x80, 0, 0, 0, st, 2) == 2;        /* get device status */
+	if (ok != !c->silent || !c->checked)
+		history("USB %s: the waiting adapter %s", c->port, ok ? "answers" : "does not answer");
+	c->checked = 1;
+	c->silent = !ok;
+	if (!ok)
+		history("USB %s: resetting the adapter: %s", c->port,
+			ioctl(fd, USBDEVFS_RESET, NULL) ? strerror(errno) : "done");
+	close(fd);
+}
+
+/* Called with every scan: ports of all adapters, and of those without a controller. */
+static void care(char (*ports)[32], int n, char (*waiting)[32], int n_waiting)
+{
+	static int speed;
+	static int was_standby;
+	int standby = tv_standby() && !tv_changing, i, j;
+	int64_t now = now_ms();
+
+	if (!speed) {
+		const char *e = getenv("CARE_SPEED");   /* for tests */
+		speed = e && atoi(e) > 0 ? atoi(e) : 1;
+	}
+	for (i = 0; i < n; i++) {
+		for (j = 0; j < 8 && strcmp(cares[j].port, ports[i]); j++)
+			;
+		if (j == 8)
+			for (j = 0; j < 7 && cares[j].port[0]; j++)
+				;
+		if (strcmp(cares[j].port, ports[i])) {
+			memset(&cares[j], 0, sizeof cares[j]);
+			strcpy(cares[j].port, ports[i]);
+		}
+		cares[j].seen = 1;
+	}
+	for (j = 0; j < 8; j++) {
+		struct care *c = &cares[j];
+
+		if (!c->port[0])
+			continue;
+		if (standby && !was_standby) {
+			c->next = now + CARE_CHECK_MS / speed;
+			c->tries = c->checked = c->silent = 0;
+			care_awake(c->port);
+		}
+		if (c->seen) {
+			if (c->reported) {
+				history("USB %s: the adapter is back after %d s", c->port, (int)((now - c->gone) / 1000));
+				care_awake(c->port);
+				c->next = now + CARE_CHECK_MS / speed;
+			}
+			c->seen = c->reported = c->tries = 0;
+			c->gone = 0;
+			for (i = 0; i < n_waiting && strcmp(waiting[i], c->port); i++)
+				;
+			if (standby && i < n_waiting && now >= c->next) {
+				c->next = now + CARE_CHECK_MS / speed;
+				care_check(c);
+			}
+			continue;
+		}
+		if (!c->gone)
+			c->gone = now;
+		if (now - c->gone < CARE_GONE_MS)
+			continue;
+		if (!c->reported) {
+			c->reported = 1;
+			c->next = now;
+			history("USB %s: the adapter is gone, TV is %s", c->port, tv_state[0] ? tv_state : "in an unknown state");
+		}
+		if (standby && now >= c->next) {
+			c->next = now + CARE_POWER_MS / speed;
+			care_power(c);
+		}
+	}
+	was_standby = standby;
+}
+
 static void scan(void)
 {
 	struct dirent **ents;
 	struct usbdev u;
 	char path[PATH_MAX];
-	int n, i, fd, n_waiting = 0;
-	char waiting[8][32];
+	int n, i, fd, n_waiting = 0, n_ports = 0;
+	char waiting[8][32], ports[8][32];
 
 	n = scandir("/sys/bus/usb/devices", &ents, is_usb_dir, versionsort);
 	for (i = 0; i < n; free(ents[i++])) {
 		snprintf(path, sizeof path, "/sys/bus/usb/devices/%s", ents[i]->d_name);
 		if (!read_usbdev(path, &u) && is_ours(&u)) {
 			adapter_log(&u);
+			if (n_ports < 8)
+				snprintf(ports[n_ports++], sizeof ports[0], "%s", u.port);
 			if (opt_dinput && !port_active(u.port))
 				repair(&u);
 		}
@@ -2194,6 +2355,7 @@ static void scan(void)
 	if (n >= 0)
 		free(ents);
 	wake_update(waiting, n_waiting);
+	care(ports, n_ports, waiting, n_waiting);
 	if (!opt_dinput)
 		return;
 	n = scandir("/sys/class/input", &ents, is_event, versionsort);
