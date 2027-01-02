@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>8BitDo Driver for LG webOS TVs</title>
+<meta name="description" content="Use 8BitDo controllers with their 2.4 GHz USB adapter on a rooted LG webOS TV.">
+<meta name="theme-color" content="#0e1218">
+<meta property="og:title" content="8BitDo Driver for LG webOS TVs">
+<meta property="og:description" content="Use 8BitDo controllers with their 2.4 GHz USB adapter on a rooted LG webOS TV.">
+<meta property="og:image" content="https://nickcst.github.io/LG-WebOS-8bitdo-Driver/app.png">
+<link rel="icon" href="icon.png">
+<style>
+:root { color-scheme: dark; --bg: #0e1218; --surface: #171d26; --raised: #222a36; --line: #2c3644;
+  --text: #eef2f7; --soft: #a3afbf; --accent: #63d471; --on-accent: #08140a; }
+body[data-pad="360"] { --accent: #b7d957; }
+body[data-pad="dualsense"] { --accent: #7fa8ff; }
+body[data-pad="ds4"] { --accent: #6fc3ff; }
+body[data-pad="switch"] { --accent: #ff7a7a; }
+* { box-sizing: border-box; margin: 0; }
+body { background: var(--bg); color: var(--text); font: 400 1.0625rem/1.6 system-ui, "Segoe UI", Roboto, sans-serif; }
+.wrap { max-width: 1120px; margin: 0 auto; padding: 0 clamp(20px, 5vw, 48px); }
+a { color: var(--accent); text-underline-offset: .2em; }
+:focus-visible { outline: 3px solid var(--text); outline-offset: 3px; }
+h1, h2 { line-height: 1.12; letter-spacing: -.02em; text-wrap: balance; }
+h1 { font-size: clamp(2.25rem, 5.5vw, 3.75rem); }
+h2 { font-size: clamp(1.6rem, 3.4vw, 2.25rem); margin-bottom: 1.5rem; }
+h3 { font-size: 1.125rem; line-height: 1.35; }
+.soft { color: var(--soft); }
+
+/* the controller, which reacts to the visitor's own */
+.hero { position: relative; display: grid; gap: 40px 56px; align-items: center; padding-top: clamp(40px, 8vw, 96px); padding-bottom: 72px; }
+.hero p { font-size: 1.1875rem; color: var(--soft); margin: 1.25rem 0 1.75rem; max-width: 34rem; }
+.stage { position: relative; min-width: 0; }
+.stage::before { content: ""; position: absolute; inset: -12% 0; opacity: .2; pointer-events: none;
+  background: radial-gradient(closest-side, var(--accent), transparent); }
+#art { position: relative; min-height: 180px; }
+#art svg { display: block; width: 100%; overflow: visible; }
+#art .b { transition: fill .08s; }
+#art path[data-b="4"], #art path[data-b="5"], #art path[data-b="6"], #art path[data-b="7"] { stroke: #fff; stroke-opacity: .22; stroke-width: 2.5; }
+#art .b.on { fill: var(--accent); fill-opacity: 1; }
+#art .stick.on circle { fill: var(--accent); }
+#hint { position: relative; text-align: center; color: var(--soft); font-size: .9375rem; margin: 12px 0 20px; }
+#types { position: relative; display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+#types button { min-height: 44px; padding: 0 16px; border: 0; border-radius: 12px; background: var(--surface); color: var(--soft);
+  font: inherit; font-size: .9375rem; cursor: pointer; }
+#types button:hover { background: var(--raised); }
+#types button[aria-pressed="true"] { background: var(--raised); color: var(--text); box-shadow: inset 0 0 0 2px var(--accent); }
+.actions { display: flex; flex-wrap: wrap; gap: 12px; }
+.btn { display: inline-flex; align-items: center; min-height: 52px; padding: 0 24px; border-radius: 14px; background: var(--raised);
+  color: var(--text); font-weight: 600; text-decoration: none; }
+.btn.main { background: var(--accent); color: var(--on-accent); }
+.btn:hover { filter: brightness(1.1); }
+
+section { padding: clamp(48px, 8vw, 88px) 0; border-top: 1px solid var(--line); }
+.features { display: grid; gap: 28px 48px; }
+.features p { color: var(--soft); margin-top: .25rem; }
+figure { margin-top: 48px; }
+figure img { display: block; width: 100%; height: auto; border-radius: 16px; border: 1px solid var(--line); }
+figcaption { color: var(--soft); font-size: .9375rem; margin-top: 12px; }
+
+.keys { display: grid; gap: 14px; }
+.keys li { list-style: none; display: grid; gap: 4px 32px; background: var(--surface); border-radius: 16px; padding: 18px 22px; }
+.keys { padding: 0; }
+kbd { display: inline-block; font: 600 .9375rem/1 inherit; font-family: inherit; background: var(--raised); border: 1px solid var(--line);
+  border-radius: 8px; padding: 7px 10px; }
+
+.steps { padding-left: 0; counter-reset: s; display: grid; gap: 22px; max-width: 46rem; }
+.steps li { list-style: none; counter-increment: s; padding-left: 56px; position: relative; }
+.steps li::before { content: counter(s); position: absolute; left: 0; top: -2px; width: 36px; height: 36px; border-radius: 50%;
+  display: grid; place-items: center; background: var(--raised); color: var(--accent); font-weight: 700; }
+.steps + p { margin-top: 28px; }
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; vertical-align: top; padding: 14px 16px 14px 0; border-bottom: 1px solid var(--line); }
+th { font-weight: 600; white-space: nowrap; }
+thead th { color: var(--soft); font-size: .9375rem; }
+footer { border-top: 1px solid var(--line); padding: 36px 0 56px; color: var(--soft); font-size: .9375rem; }
+footer p + p { margin-top: 8px; }
+@media (min-width: 720px) {
+  .features { grid-template-columns: 1fr 1fr; }
+  .keys li { grid-template-columns: 17rem 1fr; align-items: center; }
+}
+@media (min-width: 960px) { .hero { grid-template-columns: 1fr 1.1fr; } }
+@media (prefers-reduced-motion: reduce) { #art .b { transition: none; } }
+</style>
+</head>
+<body data-pad="series">
+<header class="wrap hero">
+  <div>
+    <h1>Play on your LG TV with an 8BitDo controller</h1>
+    <p>A driver for the 2.4 GHz USB adapter, with a settings app for the TV. For rooted LG webOS TVs.</p>
+    <div class="actions">
+      <a class="btn main" id="download" href="https://github.com/nickcst/LG-WebOS-8bitdo-Driver/releases/latest">Download the app</a>
+      <a class="btn" href="https://github.com/nickcst/LG-WebOS-8bitdo-Driver">View on GitHub</a>
+    </div>
+  </div>
+  <div class="stage">
+    <div id="art"></div>
+    <p id="hint" role="status">Connect a controller to this device and press a button to try it here.</p>
+    <div id="types" role="group" aria-label="Controller type that the TV's apps see"></div>
+  </div>
+</header>
+
+<main class="wrap">
+<section>
+  <h2>What it does</h2>
+  <div class="features">
+    <div><h3>Looks like a controller that apps know</h3><p>Xbox Series, Xbox 360, DualSense, DualShock 4 or Switch Pro. You choose which.</p></div>
+    <div><h3>Takes over from the TV remote</h3><p>On the Home screen, on LG's keyboard and in apps without controller support, the D-pad, A and B work like the remote.</p></div>
+    <div><h3>Every button is yours</h3><p>Change what any button does, or use one for TV volume. L4, R4 and the back paddles work, too, in D-input mode.</p></div>
+    <div><h3>Turns the TV on and off</h3><p>Off by default. Turning the TV on needs Quick Start+, and may not work after the TV has been off for many hours.</p></div>
+    <div><h3>Rumble, with a test</h3><p>Set how strong it is, and check every button, stick and trigger on the TV.</p></div>
+    <div><h3>Small and self-contained</h3><p>One program without kernel modules. It starts with the TV and runs up to four adapters.</p></div>
+  </div>
+  <figure>
+    <img src="app.png" width="1920" height="1080" loading="lazy" alt="The settings app: a drawing of the controller, five controller types and a list of settings">
+    <figcaption>The settings app on the TV. It works with the controller alone.</figcaption>
+  </figure>
+</section>
+
+<section>
+  <h2>Good to know on the sofa</h2>
+  <ul class="keys">
+    <li><span><kbd>Home</kbd> for 3 seconds</span><span class="soft">Turns the controller off, and the TV as well if you have set that.</span></li>
+    <li><span><kbd>Home</kbd> + <kbd>B</kbd> for 3 seconds</span><span class="soft">Turns off only the controller. Press Home first.</span></li>
+    <li><span><kbd>B</kbd> held, then <kbd>Home</kbd></span><span class="soft">Turns the controller on in D-input mode, for L4, R4 and the paddles. Home alone is X-input.</span></li>
+  </ul>
+</section>
+
+<section id="install">
+  <h2>Install</h2>
+  <ol class="steps">
+    <li><h3>Root the TV</h3><p class="soft">It needs <a href="https://github.com/webosbrew/webos-homebrew-channel">Homebrew Channel</a> with working root access. That is not possible on every model and firmware.</p></li>
+    <li><h3>Remove other 8BitDo drivers</h3><p class="soft">Two drivers fight over the adapter. Restart the TV afterwards, then plug the adapter in.</p></li>
+    <li><h3>Put the app on the TV</h3><p class="soft">Install the .ipk file, for example with <a href="https://github.com/webosbrew/dev-manager-desktop">webOS Dev Manager</a>.</p></li>
+    <li><h3>Open it and choose Install driver</h3><p class="soft">Then set the controller to 2.4G and turn it on. The driver keeps running when the app is closed.</p></li>
+  </ol>
+  <p class="soft">You can also <a href="https://github.com/nickcst/LG-WebOS-8bitdo-Driver#install-from-a-computer">install it from a computer</a> without the app.</p>
+</section>
+
+<section>
+  <h2>Which TVs</h2>
+  <table>
+    <thead><tr><th scope="col">webOS</th><th scope="col">Does it work?</th></tr></thead>
+    <tbody>
+      <tr><th scope="row">25</th><td>Yes, used on a 55QNED85A6C with an 8BitDo Ultimate 2 Wireless</td></tr>
+      <tr><th scope="row">6, 22 to 24</th><td>Should work, not tried on a TV yet</td></tr>
+      <tr><th scope="row">3 to 5</th><td>Should work, tested only with a similar system</td></tr>
+      <tr><th scope="row">26</th><td>The app is blocked. The driver can be tried from a computer</td></tr>
+    </tbody>
+  </table>
+  <p class="soft" style="margin-top:24px">Did it work on yours, or not? <a href="https://github.com/nickcst/LG-WebOS-8bitdo-Driver/issues">Tell us on GitHub</a>, with the TV's model and webOS version.</p>
+</section>
+</main>
+
+<footer><div class="wrap">
+  <p>Free and open source, under the <a href="https://github.com/nickcst/LG-WebOS-8bitdo-Driver/blob/main/LICENSE">MIT license</a>.</p>
+  <p>Not made or endorsed by 8BitDo, LG, Microsoft, Sony or Nintendo. Their names belong to them.</p>
+</div></footer>
+
+<script src="controller.js"></script>
+<script>
+(function () {
+  'use strict';
+  var art = document.getElementById('art'), types = document.getElementById('types'), hint = document.getElementById('hint');
+  var idle = hint.textContent, connected = false;
+
+  function choose(kind) {
+    document.body.setAttribute('data-pad', kind);
+    art.innerHTML = Controller.svg(kind);
+    Array.prototype.forEach.call(types.children, function (b) { b.setAttribute('aria-pressed', String(b.value === kind)); });
+  }
+  Controller.ORDER.forEach(function (kind) {
+    var b = document.createElement('button');
+    b.type = 'button';
+    b.value = kind;
+    b.textContent = Controller.PADS[kind].name.replace(' X|S', '');
+    b.addEventListener('click', function () { choose(kind); });
+    types.appendChild(b);
+  });
+  choose('series');
+
+  function frame() {
+    var list = navigator.getGamepads ? navigator.getGamepads() : [], pad = null, i;
+    for (i = 0; i < list.length && !pad; i++) if (list[i] && list[i].connected) pad = list[i];
+    if (pad || connected) Controller.update(art, pad);
+    if (!!pad !== connected) {
+      connected = !!pad;
+      hint.textContent = pad ? 'Your controller is connected. Press anything.' : idle;
+    }
+    if (connected) requestAnimationFrame(frame);
+  }
+  window.addEventListener('gamepadconnected', function () { if (!connected) frame(); });
+
+  /* link straight to the newest .ipk; without an answer, the button opens the release page */
+  if (window.fetch) fetch('https://api.github.com/repos/nickcst/LG-WebOS-8bitdo-Driver/releases/latest').then(function (r) {
+    return r.ok ? r.json() : null;
+  }).then(function (rel) {
+    var file = rel && rel.assets.filter(function (a) { return /\.ipk$/.test(a.name); })[0], a = document.getElementById('download');
+    if (!file) return;
+    a.href = file.browser_download_url;
+    a.textContent = 'Download version ' + rel.tag_name.replace(/^v/, '');
+  }).catch(function () {});
+})();
+</script>
+</body>
+</html>
