@@ -429,6 +429,7 @@
     var d, before = connected();
     if (!adapterMode()) { toast('The controller is off'); return; }
     d = openDialog('Turn the controller off', HOLD_HOME + 'The TV stays on as long as this page is open. ' +
+      (set.powerOff ? 'Anywhere else, hold B together with Home to leave the TV on. ' : '') +
       'If you do not use the controller, it turns itself off after a while, usually 15 minutes.');
     buttons(d, [['Close', closeDialog, true]]);
     follow(d, function (on) { if (missing(before, on)) { closeDialog(); toast('The controller is off'); } });
@@ -483,7 +484,7 @@
     group('TV');
     add(pickRow('Controller turns the TV on', 'Needs Quick Start+. Try \u201cAlso asleep\u201d if On does not work; not every TV allows it.',
       [[false, 'Off'], ['on', 'On'], ['asleep', 'Also asleep']], getter('powerOn'), setter('powerOn')));
-    add(pickRow('Controller turns the TV off', 'When you hold its Home button to turn it off, not when it goes to sleep.',
+    add(pickRow('Controller turns the TV off', 'When you hold Home to turn it off. To leave the TV on, hold B as well.',
       [[false, 'Off'], [true, 'On']], getter('powerOff'), setter('powerOff')));
     add(pickRow('Remote control on Home', 'On the Home screen the controller acts like the TV remote, which always works there.',
       [[false, 'Off'], [true, 'On']], getter('homeRemote'), setter('homeRemote')));
