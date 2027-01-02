@@ -996,9 +996,9 @@
     var d = dialog, it, i;
     if (back) {
       if (d) { if (d.back) d.back(); else closeDialog(); return; }
-      if (saveTimer) { clearTimeout(saveTimer); commit(); }     // do not lose the last change
-      if (window.PalmSystem && window.PalmSystem.platformBack) window.PalmSystem.platformBack();
-      else window.close();
+      /* not platformBack(): the TV's own question does not listen to controllers */
+      if (!repeat) buttons(openDialog('Close the app?', 'The driver keeps running.'), [
+        ['Close', function () { closeDialog(); quit(); }, true], ['Stay', closeDialog]]);
       return;
     }
     if (d) {
@@ -1077,9 +1077,17 @@
       setTimeout(leave, 1000);
       return;
     }
-    if (saveTimer) { clearTimeout(saveTimer); commit(); }
-    if (saving || busy) { setTimeout(leave, 300); return; }
+    if (!finished()) { setTimeout(leave, 300); return; }
     window.close();
+  }
+
+  function finished() {                 // do not lose the last change
+    if (saveTimer) { clearTimeout(saveTimer); commit(); }
+    return !saving && !busy;
+  }
+
+  function quit() {
+    if (finished()) window.close(); else setTimeout(quit, 300);
   }
 
   document.addEventListener('visibilitychange', function () {

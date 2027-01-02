@@ -264,6 +264,15 @@ const check = (ok, what) => { console.log((ok ? 'ok    ' : 'FAIL  ') + what); if
   await key('Enter'); await shot('assign-tv');
   await key('ArrowUp', 'ArrowRight', 'ArrowRight', 'Enter');
   await page.keyboard.press('Escape');
+  // closing it, with a change that is not saved yet
+  await page.evaluate(() => { window.left = false; window.PalmSystem = { platformBack() { window.asked = true; } }; });
+  await row('Swap'); await key('Escape');
+  check(await waitText('.box h2', 'Close the app?'), 'B on the main screen asks'); await shot('close');
+  await key('ArrowRight', 'Enter');
+  check(await page.evaluate(() => !window.left && document.getElementById('dialog').hidden), 'and can be called back');
+  await key('ArrowRight', 'Escape', 'Enter');
+  check(await page.waitForFunction(() => window.left, null, { timeout: 8000 }).then(() => true, () => false), 'or closes the app');
+  check(/--swap-ab/.test(options()) && await page.evaluate(() => !window.asked), 'after saving, and without the TV\'s own popup');
   // going Home with a change that is not saved yet
   const hide = h => page.evaluate(v => { Object.defineProperty(document, 'hidden', { configurable: true, get: () => v });
     document.dispatchEvent(new Event('visibilitychange')); }, h);
