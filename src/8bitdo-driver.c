@@ -33,6 +33,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
+#include <sys/un.h>
 #include <sys/utsname.h>
 #include <time.h>
 #include <unistd.h>
@@ -842,6 +843,7 @@ static const uint16_t REMOTE_KEYS[N_REMOTE] = { KEY_UP, KEY_DOWN, KEY_LEFT, KEY_
  * except in its controller test. */
 #define OWN_APP "com.nickcst.eightbitdo"
 #define TEST_FILE "/tmp/8bitdo-driver.test"
+static int readers;             /* keyboards that read the controller themselves and are open */
 static int app_open, chosen_open, keyboard_open, home_open, remote_fd = -1, remote_repeats;
 
 static int remote_open(void)
@@ -943,10 +945,10 @@ static void remote_update(struct pad *p, int *out)
 		else if (v)
 			tv |= 1u << (RC_VOLUP + TO_KEY - maps[i].to);
 	}
-	if (toggle && !p->toggle_held)
+	if (toggle && !p->toggle_held && !readers)
 		p->remote_toggled ^= 1;
 	p->toggle_held = toggle;
-	on = (keyboard_open || home_open || app_open || chosen_open) ^ p->remote_toggled;
+	on = !readers && (keyboard_open || home_open || app_open || chosen_open) ^ p->remote_toggled;
 	if (!on && !p->remote && !p->remote_sent) {
 		keys = 0;
 	} else {
@@ -2276,6 +2278,62 @@ static int keyboard_line(const char *s)
 	return 1;
 }
 
+/* A keyboard that reads the controller itself, such as TV Keyboard, connects to this while it is open.
+ * The TV's own reports would come up to 30 s late, and a connection ends with the program, too. */
+#define KEYBOARD_SOCKET "/tmp/8bitdo-driver.keyboard"
+#define MAX_READERS 4
+static int reader_listen = -1, reader_fds[MAX_READERS];
+
+static void readers_start(void)
+{
+	struct sockaddr_un a = { .sun_family = AF_UNIX, .sun_path = KEYBOARD_SOCKET };
+	int i;
+
+	for (i = 0; i < MAX_READERS; i++)
+		reader_fds[i] = -1;
+	unlink(KEYBOARD_SOCKET);
+	reader_listen = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+	if (reader_listen < 0 || bind(reader_listen, (struct sockaddr *)&a, sizeof a) || listen(reader_listen, 4)) {
+		logmsg("keyboards cannot ask for the controller: %s", strerror(errno));
+		if (reader_listen >= 0)
+			close(reader_listen);
+		reader_listen = -1;
+	}
+}
+
+static void readers_update(void)
+{
+	char junk[64];
+	int i, n = 0, fd, r;
+
+	for (i = 0; i < MAX_READERS; i++) {
+		if (reader_fds[i] < 0)
+			continue;
+		while ((r = read(reader_fds[i], junk, sizeof junk)) > 0)
+			;
+		if (!r || (errno != EAGAIN && errno != EINTR)) {
+			close(reader_fds[i]);
+			reader_fds[i] = -1;
+		}
+	}
+	while (reader_listen >= 0 && (fd = accept4(reader_listen, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK)) >= 0) {
+		for (i = 0; i < MAX_READERS && reader_fds[i] >= 0; i++)
+			;
+		if (i < MAX_READERS)
+			reader_fds[i] = fd;
+		else
+			close(fd);
+	}
+	for (i = 0; i < MAX_READERS; i++)
+		n += reader_fds[i] >= 0;
+	if (!n != !readers)
+		logmsg("a keyboard that reads the controller is %s", n ? "open" : "closed");
+	readers = n;
+	for (i = 0; i < MAX_PADS; i++)
+		if (pads[i].ufd >= 0)
+			pad_flush(&pads[i]);
+}
+
 static char front_app[128], home_app[128];      /* home_app: the one chosen instead of LG's */
 
 /* test_input() marks when it runs, with a time in the future while it waits. */
@@ -2881,10 +2939,11 @@ static int run(void)
 	signal(SIGPIPE, SIG_IGN);
 	signal(SIGCHLD, SIG_IGN);       /* reap open_app() children automatically */
 	uev = open_uevents();
+	readers_start();
 	note_start();
 
 	while (!stopping) {
-		struct pollfd pfd[2 + N_WATCHES + 3 * MAX_PADS];
+		struct pollfd pfd[3 + MAX_READERS + N_WATCHES + 3 * MAX_PADS];
 		int64_t now = now_ms();
 		int timeout = SCAN_MS, n;
 
@@ -2968,7 +3027,10 @@ static int run(void)
 			}
 		}
 		pfd[1 + N_WATCHES + 3 * MAX_PADS] = (struct pollfd){ .fd = wake_pipe[0], .events = POLLIN };
-		n = poll(pfd, 2 + N_WATCHES + 3 * MAX_PADS, timeout);
+		pfd[2 + N_WATCHES + 3 * MAX_PADS] = (struct pollfd){ .fd = reader_listen, .events = POLLIN };
+		for (i = 0; i < MAX_READERS; i++)
+			pfd[3 + N_WATCHES + 3 * MAX_PADS + i] = (struct pollfd){ .fd = reader_fds[i], .events = POLLIN };
+		n = poll(pfd, 3 + MAX_READERS + N_WATCHES + 3 * MAX_PADS, timeout);
 		while (read(wake_pipe[0], junk, sizeof junk) > 0)
 			;
 		if (n <= 0)
@@ -2978,6 +3040,11 @@ static int run(void)
 				;
 			next_scan = 0;
 		}
+		for (i = 0; i <= MAX_READERS; i++)
+			if (pfd[2 + N_WATCHES + 3 * MAX_PADS + i].revents) {
+				readers_update();
+				break;
+			}
 		for (i = 0; i < N_WATCHES; i++)
 			if (pfd[1 + 3 * MAX_PADS + i].revents)
 				watch_read(&watches[i]);
@@ -2999,6 +3066,8 @@ static int run(void)
 		}
 	}
 	wake_forbid();
+	if (reader_listen >= 0)
+		unlink(KEYBOARD_SOCKET);
 	for (i = 0; i < N_WATCHES; i++)
 		watch_stop(&watches[i]);
 	for (i = 0; i < MAX_PADS; i++) {

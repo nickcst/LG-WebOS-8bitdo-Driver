@@ -19,6 +19,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -1054,6 +1056,35 @@ int main(int argc, char **argv)
 	report(a, p_a, 20);
 	CHECK(WAIT(key(fd, BTN_A), 2000) && !key(rcu, KEY_ENTER), "and back");
 	report(a, none, 20);
+
+	/* --- a keyboard that reads the controller itself, where the controller is the remote */
+	struct sockaddr_un sa = { .sun_family = AF_UNIX, .sun_path = "/tmp/8bitdo-driver.keyboard" };
+	static const uint8_t p_x[20] = { 0, 20, 0, 0x40, 255 };
+	keyboard("true");
+	ms(1500);
+	report(a, p_a, 20);
+	CHECK(WAIT(key(rcu, KEY_ENTER), 2000) && !key(fd, BTN_A), "OK opens it");
+	int kb = socket(AF_UNIX, SOCK_STREAM, 0);
+	CHECK(!connect(kb, (struct sockaddr *)&sa, sizeof sa) && WAIT(!key(rcu, KEY_ENTER), 300) && !key(fd, BTN_A),
+	      "it opens: at once OK is released, and the held A does nothing in it");
+	report(a, none, 20);
+	ms(50);
+	report(a, p_x, 20);
+	CHECK(WAIT(key(fd, BTN_X) && ax(fd, ABS_Z) == 1023, 1000), "it gets X and LT");
+	report(a, p_toggle, 20);
+	report(a, none, 20);
+	ms(50);
+	report(a, p_b, 20);
+	CHECK(WAIT(key(fd, BTN_B), 1000) && !key(rcu, 412), "the button for the remote changes nothing in it");
+	close(kb);
+	CHECK(WAIT(!key(fd, BTN_B), 300) && !key(rcu, 412), "it closes: the held B does not also go back");
+	report(a, none, 20);
+	ms(50);
+	report(a, p_b, 20);
+	CHECK(WAIT(key(rcu, 412), 1000) && !key(fd, BTN_B), "then it is the remote again");
+	report(a, none, 20);
+	keyboard("false");
+	ms(1000);
 	close(rcu);
 
 	/* --- controller test */
