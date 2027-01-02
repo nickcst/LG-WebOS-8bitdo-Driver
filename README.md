@@ -46,7 +46,7 @@ An LG firmware update can remove root, and the driver with it.
 
 ## Settings app
 
-**[Download version 1.16.1](https://github.com/nickcst/LG-WebOS-8bitdo-Driver/raw/main/dist/8bitdo-driver-1.16.1.ipk)** (.ipk)
+**[Download version 1.17.1](https://github.com/nickcst/LG-WebOS-8bitdo-Driver/raw/main/dist/8bitdo-driver-1.17.1.ipk)** (.ipk)
 
 ![The settings app](docs/app.png)
 
@@ -79,7 +79,9 @@ controllers go back to X-input the next time they are turned on).
 
 **On-screen keyboard:** LG's keyboard ignores controllers. While it is open, the driver turns the D-pad or
 left stick, A and B into the remote's arrows, OK and Back. If that does not happen in some app, assign
-"TV remote on/off" to a button in the layout and switch by hand.
+"TV remote on/off" to a button in the layout and switch by hand. A keyboard that reads controllers itself, such as TV Keyboard,
+gets the whole controller while it is open, in every app. For developers: it stays connected to the Unix socket
+`/tmp/8bitdo-driver.keyboard` for that time.
 
 **Apps that ignore controllers:** when an app opens, the driver looks through its files on the TV. If it can read them
 and finds no support for controllers, the D-pad or left stick, A and B act as the TV remote. Apps that load from the internet
